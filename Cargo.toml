@@ -45,7 +45,7 @@ rtnetlink = { version = "0.24.0", default-features = false }
 # `libmnl`/`libnftnl` development-package build requirement this introduces.
 nftnl = { version = "0.9.4", features = ["nftnl-1-2-0"] }
 mnl = "0.3.1"
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
