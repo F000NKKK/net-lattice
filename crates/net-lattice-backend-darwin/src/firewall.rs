@@ -559,9 +559,7 @@ fn set_port_xport(xport: &mut pfvar::PfRuleXport, start: u16, end: u16) {
 /// module's doc comment for why every managed rule needs first-match-wins
 /// evaluation.
 fn build_pf_rule(config: &FirewallRule) -> Result<pfvar::PfRule> {
-    if config.port.is_some()
-        && !matches!(config.protocol, Some(Protocol::Tcp | Protocol::Udp))
-    {
+    if config.port.is_some() && !matches!(config.protocol, Some(Protocol::Tcp | Protocol::Udp)) {
         return Err(Error::InvalidState);
     }
     let mut rule = pfvar::PfRule {
@@ -1049,8 +1047,8 @@ mod tests {
 
     #[test]
     fn invalid_interface_index_cannot_broaden_a_pf_rule() {
-        let rule = FirewallRule::new(Direction::Inbound, Verdict::Allow)
-            .with_interface_index(u32::MAX);
+        let rule =
+            FirewallRule::new(Direction::Inbound, Verdict::Allow).with_interface_index(u32::MAX);
         assert!(matches!(build_pf_rule(&rule), Err(Error::NotFound)));
     }
 
@@ -1140,7 +1138,10 @@ mod tests {
                         Ipv4PrefixLength::new(prefix).unwrap(),
                     ));
                     let rule = FirewallRule::new(direction, verdict).with_remote(network);
-                    assert_eq!(decode_pf_rule(&build_pf_rule(&rule).expect("compile valid firewall rule")), Some(rule));
+                    assert_eq!(
+                        decode_pf_rule(&build_pf_rule(&rule).expect("compile valid firewall rule")),
+                        Some(rule)
+                    );
                 }
                 for prefix in 0..=128 {
                     let network = Network::V6(Ipv6Network::new(
@@ -1148,7 +1149,10 @@ mod tests {
                         Ipv6PrefixLength::new(prefix).unwrap(),
                     ));
                     let rule = FirewallRule::new(direction, verdict).with_remote(network);
-                    assert_eq!(decode_pf_rule(&build_pf_rule(&rule).expect("compile valid firewall rule")), Some(rule));
+                    assert_eq!(
+                        decode_pf_rule(&build_pf_rule(&rule).expect("compile valid firewall rule")),
+                        Some(rule)
+                    );
                 }
             }
         }
@@ -1162,7 +1166,10 @@ mod tests {
                     let rule = FirewallRule::new(direction, Verdict::Allow)
                         .with_protocol(protocol)
                         .with_port(PortRange::new(start, end));
-                    assert_eq!(decode_pf_rule(&build_pf_rule(&rule).expect("compile valid firewall rule")), Some(rule));
+                    assert_eq!(
+                        decode_pf_rule(&build_pf_rule(&rule).expect("compile valid firewall rule")),
+                        Some(rule)
+                    );
                 }
             }
         }
