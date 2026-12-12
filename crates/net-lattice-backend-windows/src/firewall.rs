@@ -695,37 +695,45 @@ fn apply_policy(policy: &FirewallPolicy) -> Result<()> {
     result
 }
 
+/// Merge duplicate IPv4/IPv6 projections of the same caller-authored rule.
+///
+/// Current policies use a unique UINT64 weight per rule. Old persistent WFP
+/// policies used clamped UINT8 weights: for policies beyond 255 entries
+/// several *different* rules can share weight 255. A set of rules must not
+/// arbitrarily discard all but one such rule when reading the policy back.
+/// Their original relative order is unrecoverable, but all distinct rules
+/// remain visible in enumeration order.
+fn merge_weighted_rules(
+    rules: impl IntoIterator<Item = (u64, FirewallRule)>,
+) -> Vec<FirewallRule> {
+    let mut groups: std::collections::BTreeMap<
+        u64,
+        (Vec<FirewallRule>, std::collections::HashSet<FirewallRule>),
+    > = std::collections::BTreeMap::new();
+    for (weight, rule) in rules {
+        let (ordered, seen) = groups.entry(weight).or_default();
+        if seen.insert(rule.clone()) {
+            ordered.push(rule);
+        }
+    }
+    groups
+        .into_iter()
+        .rev()
+        .flat_map(|(_, (ordered, _))| ordered)
+        .collect()
+}
+
 impl FirewallProvider for WindowsBackend {
     type FirewallRule = FirewallRule;
 
     fn firewall_rules(&self) -> Result<Vec<Self::FirewallRule>> {
         let session = open_engine()?;
         let engine = session.0;
-        (|| -> Result<Vec<FirewallRule>> {
-            let mut by_weight: std::collections::BTreeMap<
-                u64,
-                std::collections::HashSet<FirewallRule>,
-            > = std::collections::BTreeMap::new();
-            for (direction, is_v6) in ALL_LAYERS {
-                for (weight, rule) in read_layer_rules(engine, direction, is_v6)? {
-                    by_weight.entry(weight).or_default().insert(rule);
-                }
-            }
-            // Weight is assigned once per rule from its position in the
-            // caller's original flat `policy.rules` list (see
-            // `rule_weight`), regardless of direction, so — unlike the
-            // Linux backend's separate inbound/outbound chains — merging
-            // by descending weight across all four layers reconstructs the
-            // caller's exact original order, including interleaved
-            // directions. A `remote: None` rule decodes identically from
-            // both its v4 and v6 layer, which the `HashSet` collapses back
-            // to the single original rule.
-            Ok(by_weight
-                .into_iter()
-                .rev()
-                .filter_map(|(_, rules)| rules.into_iter().next())
-                .collect())
-        })()
+        let mut decoded = Vec::new();
+        for (direction, is_v6) in ALL_LAYERS {
+            decoded.extend(read_layer_rules(engine, direction, is_v6)?);
+        }
+        Ok(merge_weighted_rules(decoded))
     }
 }
 
@@ -1001,6 +1009,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn merge_preserves_all_distinct_rules_with_colliding_legacy_weights() {
+        let first = FirewallRule::new(Direction::Inbound, Verdict::Allow);
+        let second = FirewallRule::new(Direction::Outbound, Verdict::Deny);
+        let third = FirewallRule::new(Direction::Inbound, Verdict::Deny);
+        assert_eq!(
+            merge_weighted_rules([
+                (255, first.clone()),
+                (254, third.clone()),
+                (255, first.clone()),
+                (255, second.clone()),
+                (255, second.clone()),
+            ]),
+            vec![first, second, third]
+        );
+    }
+
+    #[test]
+    fn merge_restores_order_of_distinct_uint64_weights() {
+        let rules: Vec<_> = (0..1000)
+            .map(|index| {
+                let direction = if index % 2 == 0 {
+                    Direction::Inbound
+                } else {
+                    Direction::Outbound
+                };
+                FirewallRule::new(direction, Verdict::Allow).with_interface_index(index + 1)
+            })
+            .collect();
+        let weighted: Vec<_> = rules
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| (rule_weight(index, rules.len()), rule.clone()))
+            .collect();
+        let mut enumerated = weighted.clone();
+        enumerated.reverse();
+        assert_eq!(merge_weighted_rules(enumerated), rules);
     }
 
     #[test]
