@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Event streams release their transport and native subscription on EOF
+  without waiting for stream destruction. Blocking adapters retain only the
+  worker join handle until drop, so EOF does not join a running worker.
+- Native event receivers release subscriptions on EOF and share the default
+  queue capacity with synchronous receivers.
+
 - Blocking watcher adapters use the shared Async Lattice FIFO instead of
   futures-channel. Closing a stream disconnects the queue before joining its
   worker, including when the queue is full.
