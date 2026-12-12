@@ -127,12 +127,22 @@ fn ok_or_platform_error(status: u32) -> Result<()> {
 }
 
 /// Opens a WFP session against the local machine's filter engine.
-fn open_engine() -> Result<HANDLE> {
+struct Engine(HANDLE);
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FwpmEngineClose0(self.0);
+        }
+    }
+}
+
+fn open_engine() -> Result<Engine> {
     let mut engine = HANDLE::default();
     let status =
         unsafe { FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine) };
     ok_or_platform_error(status)?;
-    Ok(engine)
+    Ok(Engine(engine))
 }
 
 fn wfp_action(verdict: Verdict) -> FWPM_ACTION0 {
@@ -415,7 +425,34 @@ fn add_filter(
 }
 
 /// Deletes every filter this crate's provider previously added to `layer`.
-fn flush_layer(engine: HANDLE, layer: GUID) -> Result<()> {
+struct FilterEnumeration {
+    engine: HANDLE,
+    handle: HANDLE,
+}
+
+impl Drop for FilterEnumeration {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FwpmFilterDestroyEnumHandle0(self.engine, self.handle);
+        }
+    }
+}
+
+struct FilterPage(*mut *mut FWPM_FILTER0);
+
+impl Drop for FilterPage {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { FwpmFreeMemory0((&mut self.0 as *mut *mut *mut FWPM_FILTER0).cast()) };
+        }
+    }
+}
+
+fn visit_layer_filters(
+    engine: HANDLE,
+    layer: GUID,
+    mut visit: impl FnMut(&FWPM_FILTER0),
+) -> Result<()> {
     let mut provider_key = PROVIDER_KEY;
     let template = FWPM_FILTER_ENUM_TEMPLATE0 {
         providerKey: &mut provider_key,
@@ -428,45 +465,42 @@ fn flush_layer(engine: HANDLE, layer: GUID) -> Result<()> {
         actionMask: 0xFFFF_FFFF,
         calloutKey: std::ptr::null_mut(),
     };
-
-    let mut enum_handle = HANDLE::default();
-    let status = unsafe { FwpmFilterCreateEnumHandle0(engine, Some(&template), &mut enum_handle) };
+    let mut handle = HANDLE::default();
+    let status = unsafe { FwpmFilterCreateEnumHandle0(engine, Some(&template), &mut handle) };
     ok_or_platform_error(status)?;
+    let enumeration = FilterEnumeration { engine, handle };
 
-    let mut keys_to_delete = Vec::new();
     loop {
-        let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
+        let mut page = FilterPage(std::ptr::null_mut());
         let mut returned = 0u32;
-        let status =
-            unsafe { FwpmFilterEnum0(engine, enum_handle, 128, &mut entries, &mut returned) };
-        if status != 0 {
-            unsafe {
-                let _ = FwpmFilterDestroyEnumHandle0(engine, enum_handle);
-            }
-            return Err(Error::Platform(wfp_error_code(status)));
-        }
+        let status = unsafe {
+            FwpmFilterEnum0(engine, enumeration.handle, 128, &mut page.0, &mut returned)
+        };
+        ok_or_platform_error(status)?;
         if returned == 0 {
-            if !entries.is_null() {
-                unsafe { FwpmFreeMemory0((&mut entries as *mut *mut *mut FWPM_FILTER0).cast()) };
-            }
             break;
         }
-        for i in 0..returned as isize {
-            let entry = unsafe { *entries.offset(i) };
-            keys_to_delete.push(unsafe { (*entry).filterKey });
+        // ERROR_INVALID_DATA: a successful enumeration must return a valid page.
+        if page.0.is_null() || returned > 128 {
+            return Err(Error::Platform(wfp_error_code(13)));
         }
-        if !entries.is_null() {
-            unsafe { FwpmFreeMemory0((&mut entries as *mut *mut *mut FWPM_FILTER0).cast()) };
+        for index in 0..returned as usize {
+            let entry = unsafe { *page.0.add(index) };
+            let filter = unsafe { entry.as_ref() }
+                .ok_or_else(|| Error::Platform(wfp_error_code(13)))?;
+            visit(filter);
         }
         if returned < 128 {
             break;
         }
     }
-    unsafe {
-        let _ = FwpmFilterDestroyEnumHandle0(engine, enum_handle);
-    }
+    Ok(())
+}
 
-    for key in keys_to_delete {
+fn flush_layer(engine: HANDLE, layer: GUID) -> Result<()> {
+    let mut keys = Vec::new();
+    visit_layer_filters(engine, layer, |filter| keys.push(filter.filterKey))?;
+    for key in keys {
         let status = unsafe { FwpmFilterDeleteByKey0(engine, &key) };
         ok_or_platform_error(status)?;
     }
@@ -570,71 +604,24 @@ fn read_layer_rules(
     direction: Direction,
     is_v6: bool,
 ) -> Result<Vec<(u64, FirewallRule)>> {
-    let mut provider_key = PROVIDER_KEY;
-    let layer = layer_key(direction, is_v6);
-    let template = FWPM_FILTER_ENUM_TEMPLATE0 {
-        providerKey: &mut provider_key,
-        layerKey: layer,
-        enumType: FWP_FILTER_ENUM_OVERLAPPING,
-        flags: 0,
-        providerContextTemplate: std::ptr::null_mut(),
-        numFilterConditions: 0,
-        filterCondition: std::ptr::null_mut(),
-        actionMask: 0xFFFF_FFFF,
-        calloutKey: std::ptr::null_mut(),
-    };
-
-    let mut enum_handle = HANDLE::default();
-    let status = unsafe { FwpmFilterCreateEnumHandle0(engine, Some(&template), &mut enum_handle) };
-    ok_or_platform_error(status)?;
-
     let mut decoded = Vec::new();
-    loop {
-        let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
-        let mut returned = 0u32;
-        let status =
-            unsafe { FwpmFilterEnum0(engine, enum_handle, 128, &mut entries, &mut returned) };
-        if status != 0 {
-            unsafe {
-                let _ = FwpmFilterDestroyEnumHandle0(engine, enum_handle);
-            }
-            return Err(Error::Platform(wfp_error_code(status)));
+    visit_layer_filters(engine, layer_key(direction, is_v6), |filter| {
+        if let Some(pair) = decode_filter(filter, direction) {
+            decoded.push(pair);
         }
-        if returned == 0 {
-            if !entries.is_null() {
-                unsafe { FwpmFreeMemory0((&mut entries as *mut *mut *mut FWPM_FILTER0).cast()) };
-            }
-            break;
-        }
-        for i in 0..returned as isize {
-            let entry = unsafe { *entries.offset(i) };
-            if let Some(filter) = unsafe { entry.as_ref() }
-                && let Some(pair) = decode_filter(filter, direction)
-            {
-                decoded.push(pair);
-            }
-        }
-        if !entries.is_null() {
-            unsafe { FwpmFreeMemory0((&mut entries as *mut *mut *mut FWPM_FILTER0).cast()) };
-        }
-        if returned < 128 {
-            break;
-        }
-    }
-    unsafe {
-        let _ = FwpmFilterDestroyEnumHandle0(engine, enum_handle);
-    }
+    })?;
     Ok(decoded)
 }
 
 /// Replaces the managed provider's filters across all four ALE layers with
 /// `policy`, inside one WFP transaction.
 fn apply_policy(policy: &FirewallPolicy) -> Result<()> {
-    let engine = open_engine()?;
+    let session = open_engine()?;
+    let engine = session.0;
+    let status = unsafe { FwpmTransactionBegin0(engine, 0) };
+    ok_or_platform_error(status)?;
 
     let apply = || -> Result<()> {
-        let status = unsafe { FwpmTransactionBegin0(engine, 0) };
-        ok_or_platform_error(status)?;
 
         let mut provider_key = PROVIDER_KEY;
         let mut provider_name = wide_z("Net Lattice");
@@ -704,9 +691,6 @@ fn apply_policy(policy: &FirewallPolicy) -> Result<()> {
             let _ = FwpmTransactionAbort0(engine);
         }
     }
-    unsafe {
-        let _ = FwpmEngineClose0(engine);
-    }
     result
 }
 
@@ -714,8 +698,9 @@ impl FirewallProvider for WindowsBackend {
     type FirewallRule = FirewallRule;
 
     fn firewall_rules(&self) -> Result<Vec<Self::FirewallRule>> {
-        let engine = open_engine()?;
-        let result = (|| -> Result<Vec<FirewallRule>> {
+        let session = open_engine()?;
+        let engine = session.0;
+        (|| -> Result<Vec<FirewallRule>> {
             let mut by_weight: std::collections::BTreeMap<
                 u64,
                 std::collections::HashSet<FirewallRule>,
@@ -739,11 +724,7 @@ impl FirewallProvider for WindowsBackend {
                 .rev()
                 .filter_map(|(_, rules)| rules.into_iter().next())
                 .collect())
-        })();
-        unsafe {
-            let _ = FwpmEngineClose0(engine);
-        }
-        result
+        })()
     }
 }
 
