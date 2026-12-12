@@ -794,6 +794,71 @@ mod tests {
         }
     }
 
+    fn assert_rule_round_trip(config: FirewallRule) {
+        use nftnl::NlMsg;
+
+        let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
+        let chain = Chain::new(chain_name(config.direction), &table);
+        let mut rule = Rule::new(&chain);
+        add_expressions(&mut rule, &config);
+        let mut buf = vec![0u8; nftnl::nft_nlmsg_maxsize() as usize];
+        unsafe { rule.write(buf.as_mut_ptr().cast(), 1, MsgType::Add) };
+        let parsed = unsafe { sys::nftnl_rule_alloc() };
+        assert!(!parsed.is_null());
+        let status = unsafe { sys::nftnl_rule_nlmsg_parse(buf.as_ptr().cast(), parsed) };
+        let decoded = if status == 0 {
+            decode_rule(parsed, config.direction)
+        } else {
+            None
+        };
+        unsafe { sys::nftnl_rule_free(parsed) };
+        assert_eq!(status, 0);
+        assert_eq!(decoded, Some(config));
+    }
+
+    #[test]
+    fn all_prefix_lengths_round_trip_through_netlink() {
+        use net_lattice_ip::{
+            Ipv4Address, Ipv4Network, Ipv4PrefixLength, Ipv6Address, Ipv6Network, Ipv6PrefixLength,
+        };
+
+        for direction in [Direction::Inbound, Direction::Outbound] {
+            for verdict in [Verdict::Allow, Verdict::Deny] {
+                for prefix in 0..=32 {
+                    let remote = Network::V4(Ipv4Network::new(
+                        Ipv4Address::new(0, 0, 0, 0),
+                        Ipv4PrefixLength::new(prefix).unwrap(),
+                    ));
+                    assert_rule_round_trip(FirewallRule::new(direction, verdict).with_remote(remote));
+                }
+                for prefix in 0..=128 {
+                    let remote = Network::V6(Ipv6Network::new(
+                        Ipv6Address::new([0; 8]),
+                        Ipv6PrefixLength::new(prefix).unwrap(),
+                    ));
+                    assert_rule_round_trip(FirewallRule::new(direction, verdict).with_remote(remote));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn port_boundaries_round_trip_through_netlink() {
+        for direction in [Direction::Inbound, Direction::Outbound] {
+            for verdict in [Verdict::Allow, Verdict::Deny] {
+                for protocol in [Protocol::Tcp, Protocol::Udp] {
+                    for (start, end) in [(0, 0), (1, 1), (65535, 65535), (0, 65535)] {
+                        assert_rule_round_trip(
+                            FirewallRule::new(direction, verdict)
+                                .with_protocol(protocol)
+                                .with_port(PortRange::new(start, end)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn protocol_number_disambiguates_icmp_by_remote_family() {
         use net_lattice_ip::{Ipv6Address, Ipv6Network, Ipv6PrefixLength};
