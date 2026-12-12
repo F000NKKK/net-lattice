@@ -962,6 +962,66 @@ mod tests {
         }
     }
 
+    fn assert_filter_round_trip(rule: FirewallRule, is_v6: bool) {
+        let built = build_rule_conditions(&rule, is_v6).expect("build conditions");
+        let filter = FWPM_FILTER0 {
+            weight: weight_value(7),
+            numFilterConditions: built.conditions.len() as u32,
+            filterCondition: built.conditions.as_ptr() as *mut FWPM_FILTER_CONDITION0,
+            action: wfp_action(rule.verdict),
+            ..Default::default()
+        };
+        assert_eq!(decode_filter(&filter, rule.direction), Some((7, rule)));
+    }
+
+    #[test]
+    fn all_network_prefixes_round_trip_through_wfp() {
+        use net_lattice_ip::{Ipv4Address, Ipv6Address};
+
+        for direction in [Direction::Inbound, Direction::Outbound] {
+            for verdict in [Verdict::Allow, Verdict::Deny] {
+                for prefix in 0..=32 {
+                    let remote = Network::V4(Ipv4Network::new(
+                        Ipv4Address::new(0, 0, 0, 0),
+                        Ipv4PrefixLength::new(prefix).unwrap(),
+                    ));
+                    assert_filter_round_trip(
+                        FirewallRule::new(direction, verdict).with_remote(remote),
+                        false,
+                    );
+                }
+                for prefix in 0..=128 {
+                    let remote = Network::V6(Ipv6Network::new(
+                        Ipv6Address::new([0; 8]),
+                        Ipv6PrefixLength::new(prefix).unwrap(),
+                    ));
+                    assert_filter_round_trip(
+                        FirewallRule::new(direction, verdict).with_remote(remote),
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn port_boundaries_round_trip_through_both_wfp_families() {
+        for direction in [Direction::Inbound, Direction::Outbound] {
+            for verdict in [Verdict::Allow, Verdict::Deny] {
+                for is_v6 in [false, true] {
+                    for protocol in [Protocol::Tcp, Protocol::Udp] {
+                        for (start, end) in [(0, 0), (1, 1), (65535, 65535), (0, 65535)] {
+                            let rule = FirewallRule::new(direction, verdict)
+                                .with_protocol(protocol)
+                                .with_port(PortRange::new(start, end));
+                            assert_filter_round_trip(rule, is_v6);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn decode_filter_accepts_unconditional_rules_with_null_conditions() {
         let filter = FWPM_FILTER0 {
