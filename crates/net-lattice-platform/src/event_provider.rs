@@ -7,10 +7,23 @@ use net_lattice_core::{Error, Result};
 pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
 
 /// Non-blocking backend producer for a bounded event receiver.
-#[derive(Clone)]
 pub struct EventSender<E> {
     sender: mpsc::SyncSender<Result<E>>,
-    pending_resync: Arc<Mutex<Option<E>>>,
+    pending_resync: Arc<Mutex<Pending<E>>>,
+}
+
+struct Pending<E> {
+    marker: Option<E>,
+    receiver_alive: bool,
+}
+
+impl<E> Clone for EventSender<E> {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            pending_resync: Arc::clone(&self.pending_resync),
+        }
+    }
 }
 
 impl<E> EventSender<E> {
@@ -18,23 +31,36 @@ impl<E> EventSender<E> {
     /// delivered after buffered events and before a later ordinary event.
     pub fn send(&self, event: E, resync: E) -> bool {
         let mut pending = self.pending_resync.lock().expect("event sender poisoned");
-        if let Some(resync) = pending.take() {
-            match self.sender.try_send(Ok(resync)) {
+        if !pending.receiver_alive {
+            return false;
+        }
+        if let Some(marker) = pending.marker.take() {
+            match self.sender.try_send(Ok(marker)) {
                 Ok(()) => {}
-                Err(mpsc::TrySendError::Full(event)) => {
-                    let _ = event.ok().map(|event| *pending = Some(event));
+                Err(mpsc::TrySendError::Full(item)) => {
+                    pending.marker = item.ok();
                     return true;
                 }
-                Err(mpsc::TrySendError::Disconnected(_)) => return false,
+                Err(mpsc::TrySendError::Disconnected(item)) => {
+                    drop(pending);
+                    drop(item);
+                    return false;
+                }
             }
         }
         match self.sender.try_send(Ok(event)) {
             Ok(()) => true,
-            Err(mpsc::TrySendError::Full(_)) => {
-                *pending = Some(resync);
+            Err(mpsc::TrySendError::Full(item)) => {
+                pending.marker = Some(resync);
+                drop(pending);
+                drop(item);
                 true
             }
-            Err(mpsc::TrySendError::Disconnected(_)) => false,
+            Err(mpsc::TrySendError::Disconnected(item)) => {
+                drop(pending);
+                drop(item);
+                false
+            }
         }
     }
     /// Delivers a terminal error to the receiver, returning `false` if it has
@@ -69,7 +95,7 @@ impl<E> EventSender<E> {
 /// [`Self::recv`]. Iteration ends only after the watcher disconnects.
 pub struct EventReceiver<E> {
     receiver: mpsc::Receiver<Result<E>>,
-    pending_resync: Option<Arc<Mutex<Option<E>>>>,
+    pending_resync: Option<Arc<Mutex<Pending<E>>>>,
     deferred_error: Mutex<Option<Error>>,
     // Owns backend-specific cancellation state (for example, a Windows IP
     // Helper registration or a route-socket reader). It is intentionally
@@ -101,7 +127,10 @@ impl<E> EventReceiver<E> {
     pub fn bounded_with_capacity(capacity: usize) -> (EventSender<E>, Self) {
         assert!(capacity > 0, "event queue capacity must be non-zero");
         let (sender, receiver) = mpsc::sync_channel(capacity);
-        let pending_resync = Arc::new(Mutex::new(None));
+        let pending_resync = Arc::new(Mutex::new(Pending {
+            marker: None,
+            receiver_alive: true,
+        }));
         (
             EventSender {
                 sender,
@@ -211,7 +240,7 @@ impl<E> EventReceiver<E> {
         match self.receiver.try_recv() {
             Ok(Ok(event)) => Ok(Some(event)),
             Ok(Err(error)) => {
-                if let Some(event) = pending.as_mut().and_then(|pending| pending.take()) {
+                if let Some(event) = pending.as_mut().and_then(|pending| pending.marker.take()) {
                     *self.deferred_error.lock().expect("event receiver poisoned") = Some(error);
                     Ok(Some(event))
                 } else {
@@ -219,7 +248,7 @@ impl<E> EventReceiver<E> {
                 }
             }
             Err(error) => {
-                if let Some(event) = pending.as_mut().and_then(|pending| pending.take()) {
+                if let Some(event) = pending.as_mut().and_then(|pending| pending.marker.take()) {
                     return Ok(Some(event));
                 }
                 match error {
@@ -245,6 +274,23 @@ impl<E> EventReceiver<E> {
             Ok(Err(error)) => Err(error),
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Disconnected),
+        }
+    }
+}
+
+impl<E> Drop for EventReceiver<E> {
+    fn drop(&mut self) {
+        if let Some(pending) = &self.pending_resync {
+            let marker = {
+                let mut pending = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                pending.receiver_alive = false;
+                pending.marker.take()
+            };
+            // The producer may outlive this receiver. Release its retained
+            // marker now, and never run an application destructor locked.
+            drop(marker);
         }
     }
 }
