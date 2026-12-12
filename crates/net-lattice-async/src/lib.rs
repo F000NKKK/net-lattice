@@ -33,11 +33,13 @@ use net_lattice_platform::{AsyncEventReceiver, EventReceiver};
 /// Implements [`Stream`].
 pub struct EventStream<E> {
     receiver: EventStreamReceiver<E>,
-    stop: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
 }
 enum EventStreamReceiver<E> {
-    Blocking(Receiver<Result<E>>),
+    Blocking {
+        receiver: Receiver<Result<E>>,
+        stop: Arc<AtomicBool>,
+        worker: Option<thread::JoinHandle<()>>,
+    },
     Native(AsyncEventReceiver<E>),
 }
 
@@ -60,9 +62,11 @@ where
     let worker_stop = Arc::clone(&stop);
     let worker = thread::spawn(move || forward_receiver(receiver, sender, worker_stop));
     EventStream {
-        receiver: EventStreamReceiver::Blocking(async_receiver),
-        stop,
-        worker: Some(worker),
+        receiver: EventStreamReceiver::Blocking {
+            receiver: async_receiver,
+            stop,
+            worker: Some(worker),
+        },
     }
 }
 
@@ -98,8 +102,6 @@ fn forward_item<E>(sender: &Sender<Result<E>>, item: Result<E>, stop: &AtomicBoo
 pub fn from_async_receiver<E>(receiver: AsyncEventReceiver<E>) -> EventStream<E> {
     EventStream {
         receiver: EventStreamReceiver::Native(receiver),
-        stop: Arc::new(AtomicBool::new(false)),
-        worker: None,
     }
 }
 
@@ -108,7 +110,7 @@ impl<E> Stream for EventStream<E> {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match &mut self.receiver {
-            EventStreamReceiver::Blocking(receiver) => receiver.poll_recv(cx),
+            EventStreamReceiver::Blocking { receiver, .. } => receiver.poll_recv(cx),
             EventStreamReceiver::Native(receiver) => Pin::new(receiver).poll_recv(cx),
         }
     }
@@ -116,16 +118,20 @@ impl<E> Stream for EventStream<E> {
 
 impl<E> Drop for EventStream<E> {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        // Disconnect before joining: a producer waiting for capacity must
-        // be released even though the receiver field has not been dropped.
-        if let EventStreamReceiver::Blocking(receiver) = &mut self.receiver {
+        if let EventStreamReceiver::Blocking {
+            receiver,
+            stop,
+            worker,
+        } = &mut self.receiver
+        {
+            stop.store(true, Ordering::Release);
+            // Disconnect before joining: a producer waiting for capacity
+            // must be released while the receiver field still exists.
             receiver.close();
-        }
-        if let Some(worker) = self.worker.take() {
-            // A consumer's waker may synchronously drop the stream on the
-            // worker itself. In that case it cannot join its own thread.
-            if worker.thread().id() != thread::current().id() {
+            if let Some(worker) = worker.take()
+                && worker.thread().id() != thread::current().id()
+            {
+                // A waker may drop the stream on its own worker thread.
                 let _ = worker.join();
             }
         }
@@ -185,9 +191,11 @@ mod tests {
             let _ = forward_item(&sender, Ok(2), &worker_stop);
         });
         let stream = EventStream {
-            receiver: EventStreamReceiver::Blocking(receiver),
-            stop,
-            worker: Some(worker),
+            receiver: EventStreamReceiver::Blocking {
+                receiver,
+                stop,
+                worker: Some(worker),
+            },
         };
         drop(stream);
     }
@@ -251,12 +259,14 @@ mod tests {
 
     #[test]
     fn dropping_a_stream_ignores_a_worker_join_error() {
-        let (_sender, receiver) = AsyncEventReceiver::<u8>::bounded();
+        let (_sender, receiver) = bounded::<Result<u8>>(1);
         let worker = std::thread::spawn(|| panic!("worker terminated unexpectedly"));
         let stream = EventStream {
-            receiver: EventStreamReceiver::Native(receiver),
-            stop: Arc::new(AtomicBool::new(false)),
-            worker: Some(worker),
+            receiver: EventStreamReceiver::Blocking {
+                receiver,
+                stop: Arc::new(AtomicBool::new(false)),
+                worker: Some(worker),
+            },
         };
         drop(stream);
     }
@@ -269,12 +279,14 @@ mod tests {
             drop(receive.recv().unwrap());
             finished.send(()).unwrap();
         });
-        let (_sender, receiver) = AsyncEventReceiver::<u8>::bounded();
+        let (_sender, receiver) = bounded::<Result<u8>>(1);
         transfer
             .send(EventStream {
-                receiver: EventStreamReceiver::Native(receiver),
-                stop: Arc::new(AtomicBool::new(false)),
-                worker: Some(worker),
+                receiver: EventStreamReceiver::Blocking {
+                    receiver,
+                    stop: Arc::new(AtomicBool::new(false)),
+                    worker: Some(worker),
+                },
             })
             .ok()
             .unwrap();
