@@ -350,12 +350,43 @@ fn chain_name(direction: Direction) -> &'static CStr {
 /// Reads the `nlmsghdr` fields needed to route each dump reply: `nlmsg_len`
 /// and `nlmsg_type`, both native-endian per netlink wire format.
 fn nlmsg_header(message: &[u8]) -> Option<(u32, u16)> {
-    if message.len() < 6 {
+    if message.len() < 16 {
         return None;
     }
     let len = u32::from_ne_bytes(message[0..4].try_into().ok()?);
+    if len < 16 || len as usize > message.len() {
+        return None;
+    }
     let msg_type = u16::from_ne_bytes(message[4..6].try_into().ok()?);
     Some((len, msg_type))
+}
+
+fn malformed_reply() -> Error {
+    Error::Platform(PlatformErrorCode::Linux(libc::EPROTO))
+}
+
+fn check_dump_status(message: &[u8]) -> Result<bool> {
+    let (len, kind) = nlmsg_header(message).ok_or_else(malformed_reply)?;
+    let message = &message[..len as usize];
+    let flags = u16::from_ne_bytes([message[6], message[7]]);
+    if flags & 0x10 != 0 {
+        return Err(Error::Platform(PlatformErrorCode::Linux(libc::EINTR)));
+    }
+    let errno = match kind {
+        NLMSG_ERROR => nlmsg_error_code(message).ok_or_else(malformed_reply)?,
+        NLMSG_DONE if len == 16 => 0,
+        NLMSG_DONE => nlmsg_error_code(message).ok_or_else(malformed_reply)?,
+        _ => return Ok(false),
+    };
+    if errno > 0 {
+        return Err(malformed_reply());
+    }
+    if errno < 0 {
+        return Err(Error::Platform(PlatformErrorCode::Linux(
+            errno.checked_neg().ok_or_else(malformed_reply)?,
+        )));
+    }
+    Ok(kind == NLMSG_DONE)
 }
 
 /// Returns the raw `errno` an `NLMSG_ERROR` reply carries (its payload's
@@ -409,7 +440,11 @@ fn decode_remote(addr: &[u8], mask: &[u8]) -> Option<Network> {
         4 => {
             let addr4: [u8; 4] = addr.try_into().ok()?;
             let mask4: [u8; 4] = mask.try_into().ok()?;
-            let prefix = u32::from_be_bytes(mask4).leading_ones();
+            let bits = u32::from_be_bytes(mask4);
+            let prefix = bits.leading_ones();
+            if bits.count_ones() != prefix {
+                return None;
+            }
             let network = Ipv4Network::new(
                 std::net::Ipv4Addr::from(addr4).into(),
                 Ipv4PrefixLength::new(prefix as u8)?,
@@ -419,7 +454,11 @@ fn decode_remote(addr: &[u8], mask: &[u8]) -> Option<Network> {
         16 => {
             let addr16: [u8; 16] = addr.try_into().ok()?;
             let mask16: [u8; 16] = mask.try_into().ok()?;
-            let prefix = u128::from_be_bytes(mask16).leading_ones();
+            let bits = u128::from_be_bytes(mask16);
+            let prefix = bits.leading_ones();
+            if bits.count_ones() != prefix {
+                return None;
+            }
             let network = Ipv6Network::new(
                 std::net::Ipv6Addr::from(addr16).into(),
                 Ipv6PrefixLength::new(prefix as u8)?,
@@ -616,18 +655,12 @@ fn read_chain_rules(direction: Direction) -> Result<Vec<FirewallRule>> {
             .map_err(|err| Error::Platform(mnl_error_code(&err)))?;
         for message in messages {
             let message = message.map_err(|err| Error::Platform(mnl_error_code(&err)))?;
-            let Some((_len, msg_type)) = nlmsg_header(message) else {
-                continue;
-            };
-            if msg_type == NLMSG_DONE {
+            if check_dump_status(message)? {
                 break 'dump;
             }
+            let (_, msg_type) = nlmsg_header(message).ok_or_else(malformed_reply)?;
             if msg_type == NLMSG_ERROR {
-                let errno = nlmsg_error_code(message).unwrap_or(0);
-                if errno != 0 {
-                    return Err(Error::Platform(PlatformErrorCode::Linux(-errno)));
-                }
-                break 'dump;
+                continue;
             }
 
             let rule = unsafe { sys::nftnl_rule_alloc() };
@@ -642,6 +675,9 @@ fn read_chain_rules(direction: Direction) -> Result<Vec<FirewallRule>> {
                 rules.push(decoded);
             }
             unsafe { sys::nftnl_rule_free(rule) };
+            if parsed != 0 {
+                return Err(malformed_reply());
+            }
         }
     }
 
@@ -692,6 +728,47 @@ mod tests {
             .get_or_init(|| std::sync::Mutex::new(()))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn dump_reply(kind: u16, flags: u16, errno: Option<i32>) -> Vec<u8> {
+        let mut bytes = vec![0; 16];
+        if let Some(errno) = errno {
+            bytes.extend_from_slice(&errno.to_ne_bytes());
+        }
+        let len = bytes.len() as u32;
+        bytes[..4].copy_from_slice(&len.to_ne_bytes());
+        bytes[4..6].copy_from_slice(&kind.to_ne_bytes());
+        bytes[6..8].copy_from_slice(&flags.to_ne_bytes());
+        bytes
+    }
+
+    #[test]
+    fn dump_status_rejects_truncation_and_interruption() {
+        let ack = dump_reply(NLMSG_ERROR, 0, Some(0));
+        for len in 0..ack.len() {
+            assert!(check_dump_status(&ack[..len]).is_err());
+        }
+        assert!(matches!(check_dump_status(&ack), Ok(false)));
+        assert!(matches!(
+            check_dump_status(&dump_reply(NLMSG_DONE, 0, None)),
+            Ok(true)
+        ));
+        for errno in [-libc::EPERM, -libc::ENOMEM, i32::MIN, 1] {
+            for kind in [NLMSG_ERROR, NLMSG_DONE] {
+                assert!(check_dump_status(&dump_reply(kind, 0, Some(errno))).is_err());
+            }
+        }
+        assert!(check_dump_status(&dump_reply(NLMSG_DONE, 0x10, Some(0))).is_err());
+        assert!(check_dump_status(&dump_reply(NLMSG_ERROR, 0, None)).is_err());
+    }
+
+    #[test]
+    fn remote_decoder_rejects_noncontiguous_masks() {
+        assert!(decode_remote(&[0; 4], &[0xff, 0, 0xff, 0]).is_none());
+        let mut mask = [0; 16];
+        mask[0] = 0xff;
+        mask[15] = 1;
+        assert!(decode_remote(&[0; 16], &mask).is_none());
     }
 
     #[test]
