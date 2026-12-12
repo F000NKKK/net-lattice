@@ -497,8 +497,14 @@ fn decode_filter(filter: &FWPM_FILTER0, direction: Direction) -> Option<(u8, Fir
     };
 
     let mut rule = FirewallRule::new(direction, verdict);
-    let conditions = unsafe {
-        std::slice::from_raw_parts(filter.filterCondition, filter.numFilterConditions as usize)
+    let conditions = if filter.numFilterConditions == 0 {
+        &[]
+    } else if filter.filterCondition.is_null() {
+        return None;
+    } else {
+        unsafe {
+            std::slice::from_raw_parts(filter.filterCondition, filter.numFilterConditions as usize)
+        }
     };
     for condition in conditions {
         if condition.fieldKey == FWPM_CONDITION_IP_LOCAL_INTERFACE {
@@ -941,6 +947,30 @@ mod tests {
             let decoded = decode_filter(&filter, rule.direction);
             assert_eq!(decoded, Some((7, rule)), "round trip for {rule:?}");
         }
+    }
+
+    #[test]
+    fn decode_filter_accepts_unconditional_rules_with_null_conditions() {
+        let filter = FWPM_FILTER0 {
+            weight: weight_value(7),
+            action: wfp_action(Verdict::Allow),
+            ..Default::default()
+        };
+        assert_eq!(
+            decode_filter(&filter, Direction::Inbound),
+            Some((7, FirewallRule::new(Direction::Inbound, Verdict::Allow)))
+        );
+    }
+
+    #[test]
+    fn decode_filter_rejects_missing_condition_storage() {
+        let filter = FWPM_FILTER0 {
+            weight: weight_value(7),
+            action: wfp_action(Verdict::Allow),
+            numFilterConditions: 1,
+            ..Default::default()
+        };
+        assert_eq!(decode_filter(&filter, Direction::Inbound), None);
     }
 
     #[test]
