@@ -300,7 +300,22 @@ fn send_batch(batch: nftnl::FinalizedBatch) -> Result<()> {
 /// Builds and sends the transaction that replaces the managed table's
 /// chains and rules with `policy`, split into the `inbound`/`outbound`
 /// chains by each rule's [`FirewallRule::direction`].
+/// Reject ambiguous port selectors before altering native firewall state.
+/// Without this guard, a port with no TCP/UDP protocol would be silently
+/// omitted and could widen an Allow rule to match all protocols.
+fn validate_policy_rules(policy: &FirewallPolicy) -> Result<()> {
+    for rule in &policy.rules {
+        if rule.port.is_some()
+            && !matches!(rule.protocol, Some(Protocol::Tcp | Protocol::Udp))
+        {
+            return Err(Error::InvalidState);
+        }
+    }
+    Ok(())
+}
+
 fn apply_policy(policy: &FirewallPolicy) -> Result<()> {
+    validate_policy_rules(policy)?;
     let mut batch = Batch::new();
 
     let table = Table::new(TABLE_NAME, ProtoFamily::Inet);
@@ -808,6 +823,26 @@ mod tests {
         mask[0] = 0xff;
         mask[15] = 1;
         assert!(decode_remote(&[0; 16], &mask).is_none());
+    }
+
+    #[test]
+    fn port_matches_require_tcp_or_udp_before_native_mutation() {
+        for protocol in [None, Some(Protocol::Icmp)] {
+            let mut rule = FirewallRule::new(Direction::Inbound, Verdict::Allow)
+                .with_port(PortRange::single(443));
+            if let Some(protocol) = protocol {
+                rule = rule.with_protocol(protocol);
+            }
+            let policy = FirewallPolicy::new(Verdict::Deny).with_rule(rule);
+            assert!(matches!(validate_policy_rules(&policy), Err(Error::InvalidState)));
+        }
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            let rule = FirewallRule::new(Direction::Outbound, Verdict::Deny)
+                .with_protocol(protocol)
+                .with_port(PortRange::single(443));
+            let policy = FirewallPolicy::new(Verdict::Allow).with_rule(rule);
+            assert!(validate_policy_rules(&policy).is_ok());
+        }
     }
 
     #[test]
