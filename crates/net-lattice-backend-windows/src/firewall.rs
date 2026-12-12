@@ -710,7 +710,7 @@ fn merge_weighted_rules(rules: impl IntoIterator<Item = (u64, FirewallRule)>) ->
     > = std::collections::BTreeMap::new();
     for (weight, rule) in rules {
         let (ordered, seen) = groups.entry(weight).or_default();
-        if seen.insert(rule.clone()) {
+        if seen.insert(rule) {
             ordered.push(rule);
         }
     }
@@ -1016,11 +1016,11 @@ mod tests {
         let third = FirewallRule::new(Direction::Inbound, Verdict::Deny);
         assert_eq!(
             merge_weighted_rules([
-                (255, first.clone()),
-                (254, third.clone()),
-                (255, first.clone()),
-                (255, second.clone()),
-                (255, second.clone()),
+                (255, first),
+                (254, third),
+                (255, first),
+                (255, second),
+                (255, second),
             ]),
             vec![first, second, third]
         );
@@ -1041,7 +1041,7 @@ mod tests {
         let weighted: Vec<_> = rules
             .iter()
             .enumerate()
-            .map(|(index, rule)| (rule_weight(index, rules.len()), rule.clone()))
+            .map(|(index, rule)| (rule_weight(index, rules.len()), *rule))
             .collect();
         let mut enumerated = weighted.clone();
         enumerated.reverse();
