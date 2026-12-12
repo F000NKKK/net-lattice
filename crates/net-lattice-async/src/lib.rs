@@ -120,8 +120,7 @@ impl<E> Stream for EventStream<E> {
             EventStreamReceiver::Native(receiver) => Pin::new(receiver).poll_recv(cx),
         };
         if matches!(polled, Poll::Ready(None)) {
-            let previous =
-                std::mem::replace(&mut self.receiver, EventStreamReceiver::Ended(None));
+            let previous = std::mem::replace(&mut self.receiver, EventStreamReceiver::Ended(None));
             if let EventStreamReceiver::Blocking { worker, .. } = previous {
                 // EOF proves the producer disconnected, but its thread may
                 // still be unwinding. Do not join it from poll_next.
@@ -253,7 +252,10 @@ mod tests {
             Poll::Ready(None)
         ));
         assert!(weak_stop.upgrade().is_none());
-        assert!(matches!(stream.receiver, EventStreamReceiver::Ended(Some(_))));
+        assert!(matches!(
+            stream.receiver,
+            EventStreamReceiver::Ended(Some(_))
+        ));
         release.send(()).unwrap();
         drop(stream);
     }
