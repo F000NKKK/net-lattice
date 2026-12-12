@@ -70,11 +70,8 @@ where
 ///
 /// Kept separate from [`from_receiver`] so its terminal-channel behaviour is
 /// directly regression-tested without exposing another public API surface.
-fn forward_receiver<E>(
-    receiver: EventReceiver<E>,
-    sender: Sender<Result<E>>,
-    stop: Arc<AtomicBool>,
-) where
+fn forward_receiver<E>(receiver: EventReceiver<E>, sender: Sender<Result<E>>, stop: Arc<AtomicBool>)
+where
     E: Send + 'static,
 {
     while !stop.load(Ordering::Acquire) {
