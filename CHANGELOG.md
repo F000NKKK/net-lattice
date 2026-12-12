@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Blocking watcher adapters use the shared Async Lattice FIFO instead of
+  futures-channel. Closing a stream disconnects the queue before joining its
+  worker, including when the queue is full.
+
 - Native async event delivery uses the shared `async-lattice` bounded
   resynchronization channel; existing provider types and subscription
   contracts remain unchanged.

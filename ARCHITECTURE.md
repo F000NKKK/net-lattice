@@ -1171,3 +1171,7 @@ architecture pass, none a 1.0 prerequisite:
 Tunnel interface management is out of scope for this repository entirely;
 see [tunnel-lattice](https://github.com/F000NKKK/tunnel-lattice) in the
 wider Lattice ecosystem.
+
+The blocking watcher adapter uses the shared `async-lattice` FIFO for
+backpressure. Its receiver disconnects before worker join, releasing a
+producer blocked on a full queue. The native resync channel is unchanged.

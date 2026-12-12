@@ -18,7 +18,7 @@ use std::task::{Context, Poll};
 use std::thread;
 use std::time::Duration;
 
-use futures_channel::mpsc::{Receiver, Sender, channel};
+use async_lattice::runtime::fifo::{Receiver, Sender, bounded};
 use futures_core::Stream;
 pub use net_lattice_core::{Error, Result};
 use net_lattice_platform::{AsyncEventReceiver, EventReceiver};
@@ -37,7 +37,7 @@ pub struct EventStream<E> {
     worker: Option<thread::JoinHandle<()>>,
 }
 enum EventStreamReceiver<E> {
-    Futures(Receiver<Result<E>>),
+    Blocking(Receiver<Result<E>>),
     Native(AsyncEventReceiver<E>),
 }
 
@@ -55,12 +55,12 @@ pub fn from_receiver<E>(receiver: EventReceiver<E>) -> EventStream<E>
 where
     E: Send + 'static,
 {
-    let (sender, async_receiver) = channel(256);
+    let (sender, async_receiver) = bounded(256);
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
     let worker = thread::spawn(move || forward_receiver(receiver, sender, worker_stop));
     EventStream {
-        receiver: EventStreamReceiver::Futures(async_receiver),
+        receiver: EventStreamReceiver::Blocking(async_receiver),
         stop,
         worker: Some(worker),
     }
@@ -72,7 +72,7 @@ where
 /// directly regression-tested without exposing another public API surface.
 fn forward_receiver<E>(
     receiver: EventReceiver<E>,
-    mut sender: Sender<Result<E>>,
+    sender: Sender<Result<E>>,
     stop: Arc<AtomicBool>,
 ) where
     E: Send + 'static,
@@ -80,33 +80,21 @@ fn forward_receiver<E>(
     while !stop.load(Ordering::Acquire) {
         match receiver.recv_timeout(Duration::from_millis(50)) {
             Ok(Some(event)) => {
-                if !forward_item(&mut sender, Ok(event), &stop) {
+                if !forward_item(&sender, Ok(event), &stop) {
                     break;
                 }
             }
             Ok(None) => {}
             Err(error) => {
-                let _ = forward_item(&mut sender, Err(error), &stop);
+                let _ = forward_item(&sender, Err(error), &stop);
                 break;
             }
         }
     }
 }
 
-fn forward_item<E>(sender: &mut Sender<Result<E>>, mut item: Result<E>, stop: &AtomicBool) -> bool {
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return false;
-        }
-        match sender.try_send(item) {
-            Ok(()) => return true,
-            Err(error) if error.is_full() => {
-                item = error.into_inner();
-                thread::park_timeout(Duration::from_millis(50));
-            }
-            Err(_) => return false,
-        }
-    }
+fn forward_item<E>(sender: &Sender<Result<E>>, item: Result<E>, stop: &AtomicBool) -> bool {
+    !stop.load(Ordering::Acquire) && sender.send_blocking(item).is_ok()
 }
 
 /// Wraps a backend-native event receiver in the same public stream.
@@ -122,24 +110,22 @@ impl<E> Stream for EventStream<E> {
     type Item = Result<E>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let result = match &mut self.receiver {
-            EventStreamReceiver::Futures(receiver) => Pin::new(receiver).poll_next(cx),
+        match &mut self.receiver {
+            EventStreamReceiver::Blocking(receiver) => receiver.poll_recv(cx),
             EventStreamReceiver::Native(receiver) => Pin::new(receiver).poll_recv(cx),
-        };
-        if result.is_ready()
-            && let Some(worker) = &self.worker
-        {
-            worker.thread().unpark();
         }
-        result
     }
 }
 
 impl<E> Drop for EventStream<E> {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Disconnect before joining: a producer waiting for capacity must
+        // be released even though the receiver field has not been dropped.
+        if let EventStreamReceiver::Blocking(receiver) = &mut self.receiver {
+            receiver.close();
+        }
         if let Some(worker) = self.worker.take() {
-            worker.thread().unpark();
             // A consumer's waker may synchronously drop the stream on the
             // worker itself. In that case it cannot join its own thread.
             if worker.thread().id() != thread::current().id() {
@@ -194,15 +180,15 @@ mod tests {
 
     #[test]
     fn dropping_a_full_stream_stops_a_blocked_worker() {
-        let (mut sender, receiver) = channel::<Result<u8>>(1);
-        while sender.try_send(Ok(1)).is_ok() {}
+        let (sender, receiver) = bounded::<Result<u8>>(1);
+        assert!(sender.try_send(Ok(1)).is_ok());
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let worker = thread::spawn(move || {
-            let _ = forward_item(&mut sender, Ok(2), &worker_stop);
+            let _ = forward_item(&sender, Ok(2), &worker_stop);
         });
         let stream = EventStream {
-            receiver: EventStreamReceiver::Futures(receiver),
+            receiver: EventStreamReceiver::Blocking(receiver),
             stop,
             worker: Some(worker),
         };
@@ -211,21 +197,27 @@ mod tests {
 
     #[test]
     fn full_queue_retains_the_event_until_the_consumer_drains_it() {
-        let (mut sender, mut receiver) = channel::<Result<u8>>(1);
-        while sender.try_send(Ok(1)).is_ok() {}
+        let (sender, mut receiver) = bounded::<Result<u8>>(1);
+        assert!(sender.try_send(Ok(1)).is_ok());
         let stop = Arc::new(AtomicBool::new(false));
-        let worker = thread::spawn(move || forward_item(&mut sender, Ok(2), &stop));
-        assert_eq!(receiver.try_recv().unwrap().unwrap(), 1);
-        worker.thread().unpark();
+        let worker = thread::spawn(move || forward_item(&sender, Ok(2), &stop));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            receiver.poll_recv(&mut cx),
+            Poll::Ready(Some(Ok(1)))
+        ));
         assert!(worker.join().unwrap());
-        let remaining: Vec<_> = futures::executor::block_on(receiver.collect());
-        assert!(remaining.into_iter().any(|event| matches!(event, Ok(2))));
+        assert!(matches!(
+            receiver.poll_recv(&mut cx),
+            Poll::Ready(Some(Ok(2)))
+        ));
+        assert!(matches!(receiver.poll_recv(&mut cx), Poll::Ready(None)));
     }
 
     #[test]
     fn worker_stops_when_its_async_consumer_is_already_gone() {
         let (input, receiver) = EventReceiver::bounded();
-        let (output, async_receiver) = channel::<Result<u8>>(1);
+        let (output, async_receiver) = bounded::<Result<u8>>(1);
         drop(async_receiver);
         assert!(input.send(7, 0));
         forward_receiver(receiver, output, Arc::new(AtomicBool::new(false)));
@@ -234,7 +226,7 @@ mod tests {
     #[test]
     fn worker_rechecks_an_empty_receiver_until_shutdown_is_requested() {
         let (_sender, receiver) = EventReceiver::<u8>::bounded();
-        let (output, _async_receiver) = channel::<Result<u8>>(1);
+        let (output, _async_receiver) = bounded::<Result<u8>>(1);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_later = Arc::clone(&stop);
         std::thread::spawn(move || {
@@ -247,7 +239,7 @@ mod tests {
     #[test]
     fn adapter_handles_immediate_shutdown_and_native_stream_without_worker() {
         let (_sender, receiver) = EventReceiver::<u8>::bounded();
-        let (output, _async_receiver) = channel::<Result<u8>>(1);
+        let (output, _async_receiver) = bounded::<Result<u8>>(1);
         forward_receiver(receiver, output, Arc::new(AtomicBool::new(true)));
 
         let (_sender, receiver) = AsyncEventReceiver::<u8>::bounded();
