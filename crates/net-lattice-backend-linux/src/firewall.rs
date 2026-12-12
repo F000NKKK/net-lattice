@@ -270,15 +270,28 @@ fn send_batch(batch: nftnl::FinalizedBatch) -> Result<()> {
         .map_err(|err| Error::Platform(mnl_error_code(&err)))?;
 
     let mut buffer = vec![0u8; nftnl::nft_nlmsg_maxsize() as usize];
-    let expected_seqs = batch.sequence_numbers();
-    for expected_seq in expected_seqs {
+    let mut expected_seqs = batch.sequence_numbers();
+    // A single recv() may hold acknowledgements for *multiple* messages
+    // of the same nftables transaction. Do not discard the remainder of
+    // that datagram when advancing to the next expected sequence number:
+    // doing so can hang forever waiting for an ACK already received.
+    while !expected_seqs.is_empty() {
         let messages = socket
             .recv(&mut buffer[..])
             .map_err(|err| Error::Platform(mnl_error_code(&err)))?;
+        let mut saw_message = false;
         for message in messages {
+            saw_message = true;
             let message = message.map_err(|err| Error::Platform(mnl_error_code(&err)))?;
+            let expected_seq = expected_seqs.next().ok_or_else(malformed_reply)?;
+            validate_batch_ack(message, expected_seq)?;
+            // libmnl also validates the reply port ID and converts any
+            // nonzero kernel errno into an io::Error.
             mnl::cb_run(message, expected_seq, portid)
                 .map_err(|err| Error::Platform(mnl_error_code(&err)))?;
+        }
+        if !saw_message {
+            return Err(malformed_reply());
         }
     }
     Ok(())
@@ -400,6 +413,20 @@ fn nlmsg_error_code(message: &[u8]) -> Option<i32> {
     Some(i32::from_ne_bytes(
         message[NLMSGHDR_LEN..NLMSGHDR_LEN + 4].try_into().ok()?,
     ))
+}
+
+/// Validates the framing of a netlink ACK before handing it to libmnl.
+/// This also rejects unexpected messages and mismatched sequence numbers.
+fn validate_batch_ack(message: &[u8], expected_seq: u32) -> Result<()> {
+    let (_, msg_type) = nlmsg_header(message).ok_or_else(malformed_reply)?;
+    if msg_type != NLMSG_ERROR || nlmsg_error_code(message).is_none() {
+        return Err(malformed_reply());
+    }
+    let seq = u32::from_ne_bytes(message[8..12].try_into().map_err(|_| malformed_reply())?);
+    if seq != expected_seq {
+        return Err(malformed_reply());
+    }
+    Ok(())
 }
 
 /// Returns this expression's type name (e.g. `"meta"`, `"cmp"`,
@@ -760,6 +787,18 @@ mod tests {
         }
         assert!(check_dump_status(&dump_reply(NLMSG_DONE, 0x10, Some(0))).is_err());
         assert!(check_dump_status(&dump_reply(NLMSG_ERROR, 0, None)).is_err());
+    }
+
+    #[test]
+    fn batch_ack_validation_checks_length_type_and_sequence() {
+        let mut ack = dump_reply(NLMSG_ERROR, 0, Some(0));
+        ack[8..12].copy_from_slice(&42u32.to_ne_bytes());
+        assert!(validate_batch_ack(&ack, 42).is_ok());
+        assert!(validate_batch_ack(&ack, 43).is_err());
+        assert!(validate_batch_ack(&ack[..19], 42).is_err());
+        assert!(validate_batch_ack(&dump_reply(NLMSG_DONE, 0, None), 0).is_err());
+        ack[0..4].copy_from_slice(&32u32.to_ne_bytes());
+        assert!(validate_batch_ack(&ack, 42).is_err());
     }
 
     #[test]
