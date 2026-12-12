@@ -558,7 +558,12 @@ fn set_port_xport(xport: &mut pfvar::PfRuleXport, start: u16, end: u16) {
 /// Compiles `config` into a `pf_rule`. `quick` is always set — see this
 /// module's doc comment for why every managed rule needs first-match-wins
 /// evaluation.
-fn build_pf_rule(config: &FirewallRule) -> pfvar::PfRule {
+fn build_pf_rule(config: &FirewallRule) -> Result<pfvar::PfRule> {
+    if config.port.is_some()
+        && !matches!(config.protocol, Some(Protocol::Tcp | Protocol::Udp))
+    {
+        return Err(Error::InvalidState);
+    }
     let mut rule = pfvar::PfRule {
         action: pf_action(config.verdict),
         direction: pf_direction(config.direction),
@@ -570,11 +575,12 @@ fn build_pf_rule(config: &FirewallRule) -> pfvar::PfRule {
     if let Some(index) = config.interface_index {
         let mut name_buf = [0u8; libc::IF_NAMESIZE];
         let name_ptr = unsafe { libc::if_indextoname(index, name_buf.as_mut_ptr().cast()) };
-        if !name_ptr.is_null() {
-            let name_len = name_buf.iter().position(|&b| b == 0).unwrap_or(0);
-            let copy_len = name_len.min(pfvar::IFNAMSIZ - 1);
-            rule.ifname[..copy_len].copy_from_slice(&name_buf[..copy_len]);
+        if name_ptr.is_null() {
+            return Err(Error::NotFound);
         }
+        let name_len = name_buf.iter().position(|&b| b == 0).unwrap_or(0);
+        let copy_len = name_len.min(pfvar::IFNAMSIZ - 1);
+        rule.ifname[..copy_len].copy_from_slice(&name_buf[..copy_len]);
     }
 
     if let Some(remote) = config.remote {
@@ -605,7 +611,7 @@ fn build_pf_rule(config: &FirewallRule) -> pfvar::PfRule {
         }
     }
 
-    rule
+    Ok(rule)
 }
 
 fn default_rule(verdict: Verdict) -> pfvar::PfRule {
@@ -654,6 +660,14 @@ enum TransactionStep {
 }
 
 fn apply_policy(policy: &FirewallPolicy) -> Result<()> {
+    // Compile and validate the entire policy before opening /dev/pf or
+    // starting a kernel transaction. An unknown interface must never turn
+    // into an unconditional rule if the lookup fails.
+    let compiled_rules = policy
+        .rules
+        .iter()
+        .map(build_pf_rule)
+        .collect::<Result<Vec<_>>>()?;
     let fd = open_pf()?;
     let raw_fd = std::os::fd::AsRawFd::as_raw_fd(&fd);
     let mut trans_entry = pfvar::PfiocTransE {
@@ -686,8 +700,8 @@ fn apply_policy(policy: &FirewallPolicy) -> Result<()> {
                     pfvar::as_ioctl_arg(&mut request),
                 )
             };
-            for config in &policy.rules {
-                add(build_pf_rule(config))?;
+            for &rule in &compiled_rules {
+                add(rule)?;
             }
             add(default_rule(policy.default_verdict))?;
             ioctl_checked(raw_fd, pfvar::DIOCXCOMMIT, pfvar::as_ioctl_arg(&mut trans))
@@ -1024,12 +1038,37 @@ mod tests {
         ];
 
         for rule in cases {
-            let built = build_pf_rule(&rule);
+            let built = build_pf_rule(&rule).expect("compile valid firewall rule");
             assert_eq!(
                 decode_pf_rule(&built),
                 Some(rule),
                 "round trip for {rule:?}"
             );
+        }
+    }
+
+    #[test]
+    fn invalid_interface_index_cannot_broaden_a_pf_rule() {
+        let rule = FirewallRule::new(Direction::Inbound, Verdict::Allow)
+            .with_interface_index(u32::MAX);
+        assert!(matches!(build_pf_rule(&rule), Err(Error::NotFound)));
+    }
+
+    #[test]
+    fn port_matches_require_tcp_or_udp() {
+        for protocol in [None, Some(Protocol::Icmp)] {
+            let mut rule = FirewallRule::new(Direction::Inbound, Verdict::Allow)
+                .with_port(PortRange::single(443));
+            if let Some(protocol) = protocol {
+                rule = rule.with_protocol(protocol);
+            }
+            assert!(matches!(build_pf_rule(&rule), Err(Error::InvalidState)));
+        }
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            let rule = FirewallRule::new(Direction::Outbound, Verdict::Deny)
+                .with_protocol(protocol)
+                .with_port(PortRange::single(443));
+            assert!(build_pf_rule(&rule).is_ok());
         }
     }
 
@@ -1101,7 +1140,7 @@ mod tests {
                         Ipv4PrefixLength::new(prefix).unwrap(),
                     ));
                     let rule = FirewallRule::new(direction, verdict).with_remote(network);
-                    assert_eq!(decode_pf_rule(&build_pf_rule(&rule)), Some(rule));
+                    assert_eq!(decode_pf_rule(&build_pf_rule(&rule).expect("compile valid firewall rule")), Some(rule));
                 }
                 for prefix in 0..=128 {
                     let network = Network::V6(Ipv6Network::new(
@@ -1109,7 +1148,7 @@ mod tests {
                         Ipv6PrefixLength::new(prefix).unwrap(),
                     ));
                     let rule = FirewallRule::new(direction, verdict).with_remote(network);
-                    assert_eq!(decode_pf_rule(&build_pf_rule(&rule)), Some(rule));
+                    assert_eq!(decode_pf_rule(&build_pf_rule(&rule).expect("compile valid firewall rule")), Some(rule));
                 }
             }
         }
@@ -1123,7 +1162,7 @@ mod tests {
                     let rule = FirewallRule::new(direction, Verdict::Allow)
                         .with_protocol(protocol)
                         .with_port(PortRange::new(start, end));
-                    assert_eq!(decode_pf_rule(&build_pf_rule(&rule)), Some(rule));
+                    assert_eq!(decode_pf_rule(&build_pf_rule(&rule).expect("compile valid firewall rule")), Some(rule));
                 }
             }
         }
