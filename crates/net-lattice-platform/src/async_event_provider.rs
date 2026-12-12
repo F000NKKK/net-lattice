@@ -5,6 +5,8 @@ use std::task::{Context, Poll};
 use async_lattice::runtime::channel::{Receiver, Sender, bounded_resync};
 use net_lattice_core::{Error, Result};
 
+use crate::event_provider::DEFAULT_EVENT_QUEUE_CAPACITY;
+
 /// Sender half of a bounded, executor-independent event channel.
 ///
 /// This is an implementation detail of the feature-gated async provider
@@ -30,7 +32,7 @@ impl<E> AsyncEventReceiver<E> {
     /// Creates a bounded transport using the same capacity as `EventReceiver`.
     pub fn bounded() -> (AsyncEventSender<E>, Self) {
         let (sender, receiver) =
-            bounded_resync(EventReceiverCapacity::VALUE, || Error::InvalidState);
+            bounded_resync(DEFAULT_EVENT_QUEUE_CAPACITY, || Error::InvalidState);
         (
             AsyncEventSender { inner: sender },
             Self {
@@ -50,8 +52,14 @@ impl<E> AsyncEventReceiver<E> {
     }
 
     /// Polls the next event without tying the platform crate to a futures API.
+    /// On end-of-stream, releases the native subscription immediately.
     pub fn poll_recv(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<E>>> {
-        Pin::new(&mut self.get_mut().inner).poll_recv(cx)
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_recv(cx);
+        if matches!(result, Poll::Ready(None)) {
+            drop(this.subscription.take());
+        }
+        result
     }
 }
 
@@ -65,12 +73,6 @@ impl<E> AsyncEventSender<E> {
     pub fn send_error(&self, error: Error) -> bool {
         self.inner.send_error(error)
     }
-}
-
-/// Kept here instead of exposing a second public capacity constant.
-struct EventReceiverCapacity;
-impl EventReceiverCapacity {
-    const VALUE: usize = 256;
 }
 
 #[cfg(test)]
@@ -98,11 +100,11 @@ mod tests {
     #[test]
     fn overflow_delivers_resync_before_a_later_event() {
         let (sender, mut receiver) = AsyncEventReceiver::bounded();
-        for event in 0..EventReceiverCapacity::VALUE {
+        for event in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(sender.send(event, || 999));
         }
         assert!(sender.send(256, || 999));
-        for event in 0..EventReceiverCapacity::VALUE {
+        for event in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(matches!(poll(&mut receiver), Poll::Ready(Some(Ok(value))) if value == event));
         }
         assert!(sender.send(257, || 999));
@@ -113,11 +115,11 @@ mod tests {
     #[test]
     fn overflow_is_reported_even_if_no_more_events_arrive() {
         let (sender, mut receiver) = AsyncEventReceiver::bounded();
-        for event in 0..EventReceiverCapacity::VALUE {
+        for event in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(sender.send(event, || 999));
         }
         assert!(sender.send(256, || 999));
-        for event in 0..EventReceiverCapacity::VALUE {
+        for event in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(matches!(poll(&mut receiver), Poll::Ready(Some(Ok(value))) if value == event));
         }
         assert!(matches!(poll(&mut receiver), Poll::Ready(Some(Ok(999)))));
@@ -127,14 +129,14 @@ mod tests {
     #[test]
     fn resync_factory_can_reenter_sender_without_locking_up() {
         let (sender, mut receiver) = AsyncEventReceiver::bounded();
-        for event in 0..EventReceiverCapacity::VALUE {
+        for event in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(sender.send(event, || 999));
         }
         assert!(sender.send(256, || {
             assert!(sender.send(257, || 998));
             999
         }));
-        for _ in 0..EventReceiverCapacity::VALUE {
+        for _ in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(poll(&mut receiver).is_ready());
         }
         assert!(matches!(poll(&mut receiver), Poll::Ready(Some(Ok(999)))));
@@ -151,7 +153,7 @@ mod tests {
         }
         let (sender, mut receiver) = AsyncEventReceiver::bounded();
         let sender = Arc::new(sender);
-        for event in 0..EventReceiverCapacity::VALUE {
+        for event in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(sender.send(event, || 999));
         }
         let (started, started_rx) = std::sync::mpsc::channel();
@@ -167,7 +169,7 @@ mod tests {
         started_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
-        for _ in 0..EventReceiverCapacity::VALUE {
+        for _ in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(poll(&mut receiver).is_ready());
         }
         let wake_count = Arc::new(WakeCounter(AtomicUsize::new(0)));
@@ -185,14 +187,14 @@ mod tests {
     #[test]
     fn panicking_resync_factory_ends_stream_with_an_error() {
         let (sender, mut receiver) = AsyncEventReceiver::bounded();
-        for event in 0..EventReceiverCapacity::VALUE {
+        for event in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(sender.send(event, || 999));
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             sender.send(256, || panic!("resync failed"));
         }));
         assert!(result.is_err());
-        for _ in 0..EventReceiverCapacity::VALUE {
+        for _ in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(poll(&mut receiver).is_ready());
         }
         assert!(matches!(
@@ -206,12 +208,12 @@ mod tests {
     #[test]
     fn terminal_error_survives_a_full_queue() {
         let (sender, mut receiver) = AsyncEventReceiver::bounded();
-        for event in 0..EventReceiverCapacity::VALUE {
+        for event in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(sender.send(event, || 999));
         }
         assert!(sender.send_error(net_lattice_core::Error::InvalidState));
         drop(sender);
-        for _ in 0..EventReceiverCapacity::VALUE {
+        for _ in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(poll(&mut receiver).is_ready());
         }
         assert!(matches!(
@@ -232,6 +234,23 @@ mod tests {
     }
 
     #[test]
+    fn native_receiver_releases_subscription_at_eof() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (sender, receiver) = AsyncEventReceiver::<u32>::bounded();
+        let mut receiver = receiver.with_subscription(DropGuard(Arc::clone(&drops)));
+        assert!(sender.send(1, || 0));
+        drop(sender);
+
+        assert!(matches!(poll(&mut receiver), Poll::Ready(Some(Ok(1)))));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(matches!(poll(&mut receiver), Poll::Ready(None)));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(matches!(poll(&mut receiver), Poll::Ready(None)));
+        drop(receiver);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn subscription_is_dropped_and_closed_consumer_is_reported() {
         let drops = Arc::new(AtomicUsize::new(0));
         let (sender, receiver) = AsyncEventReceiver::<u32>::bounded();
@@ -244,7 +263,7 @@ mod tests {
     #[test]
     fn closed_consumer_is_reported_while_a_resync_is_pending() {
         let (sender, receiver) = AsyncEventReceiver::bounded();
-        for event in 0..EventReceiverCapacity::VALUE {
+        for event in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(sender.send(event, || 999));
         }
         assert!(sender.send(256, || 999));
@@ -255,7 +274,7 @@ mod tests {
     #[test]
     fn pending_resync_stays_pending_while_the_async_channel_is_full() {
         let (sender, _receiver) = AsyncEventReceiver::bounded();
-        for event in 0..EventReceiverCapacity::VALUE {
+        for event in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(sender.send(event, || 999));
         }
         assert!(sender.send(256, || 999));
@@ -298,12 +317,12 @@ mod tests {
 
     fn exercise_sender_paths<E: Copy + Send + 'static>(event: E, resync: E) {
         let (sender, mut receiver) = AsyncEventReceiver::<E>::bounded();
-        for _ in 0..EventReceiverCapacity::VALUE {
+        for _ in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(sender.send(event, || resync));
         }
         assert!(sender.send(event, || resync));
         assert!(sender.send(event, || resync));
-        for _ in 0..EventReceiverCapacity::VALUE {
+        for _ in 0..DEFAULT_EVENT_QUEUE_CAPACITY {
             assert!(poll(&mut receiver).is_ready());
         }
         assert!(sender.send(event, || resync));
