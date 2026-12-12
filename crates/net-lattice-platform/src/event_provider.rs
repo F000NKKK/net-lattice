@@ -361,6 +361,56 @@ mod tests {
     }
 
     #[test]
+    fn dropping_receiver_releases_marker_even_with_live_senders() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (sender, receiver) = EventReceiver::bounded_with_capacity(1);
+        // DropGuard is deliberately not Clone: cloning an endpoint must not
+        // require cloning its payload type.
+        let other_sender = sender.clone();
+        let event = || DropGuard(Arc::clone(&drops));
+        assert!(sender.send(event(), event()));
+        assert!(other_sender.send(event(), event()));
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+        drop(receiver);
+        assert_eq!(drops.load(Ordering::SeqCst), 4);
+        assert!(!sender.send(event(), event()));
+        assert!(!other_sender.send(event(), event()));
+        assert_eq!(drops.load(Ordering::SeqCst), 8);
+        assert!(sender.pending_resync.lock().unwrap().marker.is_none());
+    }
+
+    #[test]
+    fn discarded_overflow_values_are_destroyed_outside_the_lock() {
+        struct Probe {
+            pending: std::sync::Weak<Mutex<Pending<Probe>>>,
+            unlocked: Arc<AtomicUsize>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(pending) = self.pending.upgrade()
+                    && pending.try_lock().is_ok()
+                {
+                    self.unlocked.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let (sender, receiver) = EventReceiver::bounded_with_capacity(1);
+        let unlocked = Arc::new(AtomicUsize::new(0));
+        let event = || Probe {
+            pending: Arc::downgrade(&sender.pending_resync),
+            unlocked: Arc::clone(&unlocked),
+        };
+        assert!(sender.send(event(), event()));
+        assert!(sender.send(event(), event()));
+        assert!(sender.send(event(), event()));
+        assert_eq!(unlocked.load(Ordering::SeqCst), 4);
+        drop(receiver);
+        assert_eq!(unlocked.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
     fn recv_returns_disconnected_once_the_sender_is_dropped() {
         let (sender, receiver) = EventReceiver::<u32>::bounded();
         drop(sender);
