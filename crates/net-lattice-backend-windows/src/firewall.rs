@@ -73,7 +73,8 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
     FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_PROVIDER0, FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0,
     FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
-    FwpmFilterDeleteByKey0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmProviderAdd0,
+    FwpmFilterDeleteByKey0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
+    FwpmProviderAdd0,
     FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
 };
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
@@ -451,11 +452,17 @@ fn flush_layer(engine: HANDLE, layer: GUID) -> Result<()> {
             return Err(Error::Platform(wfp_error_code(status)));
         }
         if returned == 0 {
+            if !entries.is_null() {
+                unsafe { FwpmFreeMemory0((&mut entries as *mut *mut *mut FWPM_FILTER0).cast()) };
+            }
             break;
         }
         for i in 0..returned as isize {
             let entry = unsafe { *entries.offset(i) };
             keys_to_delete.push(unsafe { (*entry).filterKey });
+        }
+        if !entries.is_null() {
+            unsafe { FwpmFreeMemory0((&mut entries as *mut *mut *mut FWPM_FILTER0).cast()) };
         }
         if returned < 128 {
             break;
@@ -600,6 +607,9 @@ fn read_layer_rules(
             return Err(Error::Platform(wfp_error_code(status)));
         }
         if returned == 0 {
+            if !entries.is_null() {
+                unsafe { FwpmFreeMemory0((&mut entries as *mut *mut *mut FWPM_FILTER0).cast()) };
+            }
             break;
         }
         for i in 0..returned as isize {
@@ -609,6 +619,9 @@ fn read_layer_rules(
             {
                 decoded.push(pair);
             }
+        }
+        if !entries.is_null() {
+            unsafe { FwpmFreeMemory0((&mut entries as *mut *mut *mut FWPM_FILTER0).cast()) };
         }
         if returned < 128 {
             break;
