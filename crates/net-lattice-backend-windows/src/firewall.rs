@@ -514,10 +514,13 @@ fn flush_layer(engine: HANDLE, layer: GUID) -> Result<()> {
 /// every other unrecognized condition is skipped rather than failing the
 /// whole decode, so a future filter shape degrades gracefully.
 fn decode_filter(filter: &FWPM_FILTER0, direction: Direction) -> Option<(u64, FirewallRule)> {
-    if filter.weight.r#type != FWP_UINT64 {
-        return None;
-    }
-    let weight = *unsafe { filter.weight.Anonymous.uint64.as_ref() }?;
+    // Current policies use explicit UINT64 weights. Older persisted policies
+    // used UINT8; accept both when inspecting rules after an upgrade.
+    let weight = match filter.weight.r#type {
+        FWP_UINT64 => *unsafe { filter.weight.Anonymous.uint64.as_ref() }?,
+        FWP_UINT8 => u64::from(unsafe { filter.weight.Anonymous.uint8 }),
+        _ => return None,
+    };
     if weight == 0 {
         return None;
     }
@@ -997,6 +1000,47 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn decode_filter_reads_persisted_uint8_weights() {
+        for weight in [0u8, 1, 2, 127, 254, 255] {
+            for direction in [Direction::Inbound, Direction::Outbound] {
+                let filter = FWPM_FILTER0 {
+                    weight: FWP_VALUE0 {
+                        r#type: FWP_UINT8,
+                        Anonymous: FWP_VALUE0_0 { uint8: weight },
+                    },
+                    action: wfp_action(Verdict::Allow),
+                    ..Default::default()
+                };
+                let expected = if weight == 0 {
+                    None
+                } else {
+                    Some((
+                        u64::from(weight),
+                        FirewallRule::new(direction, Verdict::Allow),
+                    ))
+                };
+                assert_eq!(decode_filter(&filter, direction), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn decode_filter_preserves_large_uint64_weights() {
+        for weight in [1u64, 255, 256, 65_535, u32::MAX as u64, u64::MAX] {
+            let mut stored_weight = weight;
+            let filter = FWPM_FILTER0 {
+                weight: weight_value(&mut stored_weight),
+                action: wfp_action(Verdict::Deny),
+                ..Default::default()
+            };
+            assert_eq!(
+                decode_filter(&filter, Direction::Outbound),
+                Some((weight, FirewallRule::new(Direction::Outbound, Verdict::Deny)))
+            );
         }
     }
 
