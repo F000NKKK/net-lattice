@@ -1086,7 +1086,10 @@ mod tests {
             };
             assert_eq!(
                 decode_filter(&filter, Direction::Outbound),
-                Some((weight, FirewallRule::new(Direction::Outbound, Verdict::Deny)))
+                Some((
+                    weight,
+                    FirewallRule::new(Direction::Outbound, Verdict::Deny)
+                ))
             );
         }
     }
