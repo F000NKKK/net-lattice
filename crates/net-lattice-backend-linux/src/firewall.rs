@@ -829,14 +829,18 @@ mod tests {
                         Ipv4Address::new(0, 0, 0, 0),
                         Ipv4PrefixLength::new(prefix).unwrap(),
                     ));
-                    assert_rule_round_trip(FirewallRule::new(direction, verdict).with_remote(remote));
+                    assert_rule_round_trip(
+                        FirewallRule::new(direction, verdict).with_remote(remote),
+                    );
                 }
                 for prefix in 0..=128 {
                     let remote = Network::V6(Ipv6Network::new(
                         Ipv6Address::new([0; 8]),
                         Ipv6PrefixLength::new(prefix).unwrap(),
                     ));
-                    assert_rule_round_trip(FirewallRule::new(direction, verdict).with_remote(remote));
+                    assert_rule_round_trip(
+                        FirewallRule::new(direction, verdict).with_remote(remote),
+                    );
                 }
             }
         }
