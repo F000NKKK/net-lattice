@@ -2908,14 +2908,25 @@ mod tests {
         );
     }
 
+    /// The synchronous inspection surface must not enter or create a Tokio
+    /// runtime: callers may already be inside their own current-thread
+    /// executor. Keep this regression read-only and unprivileged.
     #[test]
-    fn synchronous_routes_work_inside_a_runtime() {
+    fn synchronous_inspection_works_inside_an_external_runtime() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
-            .expect("create test runtime");
+            .expect("create external test runtime");
         runtime.block_on(async {
             let backend = DarwinBackend::new().expect("open route socket inside runtime");
+            let interfaces = backend.interfaces().expect("read interfaces inside runtime");
+            assert!(
+                interfaces.iter().any(|interface| interface.name == "lo0"),
+                "macOS loopback should remain visible inside a runtime"
+            );
+            backend.addresses().expect("read addresses inside runtime");
             backend.routes().expect("read routes inside runtime");
+            backend.neighbors().expect("read neighbors inside runtime");
+            backend.dns_config().expect("read DNS inside runtime");
             drop(backend);
         });
     }
