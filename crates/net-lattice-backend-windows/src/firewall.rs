@@ -703,9 +703,7 @@ fn apply_policy(policy: &FirewallPolicy) -> Result<()> {
 /// arbitrarily discard all but one such rule when reading the policy back.
 /// Their original relative order is unrecoverable, but all distinct rules
 /// remain visible in enumeration order.
-fn merge_weighted_rules(
-    rules: impl IntoIterator<Item = (u64, FirewallRule)>,
-) -> Vec<FirewallRule> {
+fn merge_weighted_rules(rules: impl IntoIterator<Item = (u64, FirewallRule)>) -> Vec<FirewallRule> {
     let mut groups: std::collections::BTreeMap<
         u64,
         (Vec<FirewallRule>, std::collections::HashSet<FirewallRule>),
