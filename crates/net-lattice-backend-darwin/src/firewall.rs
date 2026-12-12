@@ -446,15 +446,16 @@ fn ioctl_checked(fd: i32, request: libc::c_ulong, arg: *mut std::ffi::c_void) ->
     }
 }
 
-fn open_pf() -> Result<i32> {
+fn open_pf() -> Result<std::os::fd::OwnedFd> {
     let path = CString::new("/dev/pf").expect("static path has no interior NUL");
-    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR) };
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
     if fd < 0 {
         return Err(Error::Platform(darwin_error_code(
             &io::Error::last_os_error(),
         )));
     }
-    Ok(fd)
+    // SAFETY: open returned a valid, newly owned descriptor.
+    Ok(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) })
 }
 
 fn pf_action(verdict: Verdict) -> u8 {
@@ -633,8 +634,30 @@ fn begin_pool_ticket(fd: i32) -> Result<u32> {
 /// (each compiled with `quick = 1`) plus one trailing unconditional
 /// `quick` rule for `policy.default_verdict`, inside one
 /// `DIOCXBEGIN`/`DIOCADDRULE`/`DIOCXCOMMIT` transaction.
+/// Execute a transaction without losing the original failure if rollback fails.
+fn run_transaction<T>(
+    mut operation: impl FnMut(TransactionStep) -> Result<T>,
+) -> Result<T> {
+    operation(TransactionStep::Begin)?;
+    match operation(TransactionStep::Apply) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let _ = operation(TransactionStep::Rollback);
+            Err(error)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransactionStep {
+    Begin,
+    Apply,
+    Rollback,
+}
+
 fn apply_policy(policy: &FirewallPolicy) -> Result<()> {
     let fd = open_pf()?;
+    let raw_fd = std::os::fd::AsRawFd::as_raw_fd(&fd);
     let mut trans_entry = pfvar::PfiocTransE {
         rs_num: pfvar::PF_RULESET_FILTER,
         anchor: anchor_bytes(),
@@ -645,12 +668,13 @@ fn apply_policy(policy: &FirewallPolicy) -> Result<()> {
         esize: size_of::<pfvar::PfiocTransE>() as i32,
         array: &mut trans_entry,
     };
-    let result = (|| -> Result<()> {
-        ioctl_checked(fd, pfvar::DIOCXBEGIN, pfvar::as_ioctl_arg(&mut trans))?;
-
-        let mut apply = || -> Result<()> {
+    run_transaction(|step| match step {
+        TransactionStep::Begin => {
+            ioctl_checked(raw_fd, pfvar::DIOCXBEGIN, pfvar::as_ioctl_arg(&mut trans))
+        }
+        TransactionStep::Apply => {
             let add = |rule: pfvar::PfRule| -> Result<()> {
-                let pool_ticket = begin_pool_ticket(fd)?;
+                let pool_ticket = begin_pool_ticket(raw_fd)?;
                 let mut request = pfvar::PfiocRule {
                     ticket: trans_entry.ticket,
                     pool_ticket,
@@ -658,27 +682,18 @@ fn apply_policy(policy: &FirewallPolicy) -> Result<()> {
                     rule,
                     ..Default::default()
                 };
-                ioctl_checked(fd, pfvar::DIOCADDRULE, pfvar::as_ioctl_arg(&mut request))
+                ioctl_checked(raw_fd, pfvar::DIOCADDRULE, pfvar::as_ioctl_arg(&mut request))
             };
-
             for config in &policy.rules {
                 add(build_pf_rule(config))?;
             }
             add(default_rule(policy.default_verdict))?;
-
-            ioctl_checked(fd, pfvar::DIOCXCOMMIT, pfvar::as_ioctl_arg(&mut trans))
-        };
-
-        let result = apply();
-        if result.is_err() {
-            let _ = ioctl_checked(fd, pfvar::DIOCXROLLBACK, pfvar::as_ioctl_arg(&mut trans));
+            ioctl_checked(raw_fd, pfvar::DIOCXCOMMIT, pfvar::as_ioctl_arg(&mut trans))
         }
-        result
-    })();
-    unsafe {
-        libc::close(fd);
-    }
-    result
+        TransactionStep::Rollback => {
+            ioctl_checked(raw_fd, pfvar::DIOCXROLLBACK, pfvar::as_ioctl_arg(&mut trans))
+        }
+    })
 }
 
 /// Decodes one `xport` back into a [`PortRange`], the inverse of
@@ -796,8 +811,9 @@ fn protocol_from_number(number: u8) -> Option<Protocol> {
 /// inbound/outbound chains — this preserves the caller's exact original
 /// order, including interleaved directions.
 fn read_anchor_rules() -> Result<Vec<FirewallRule>> {
-    let fd = open_pf()?;
-    let result = (|| -> Result<Vec<FirewallRule>> {
+    let owned_fd = open_pf()?;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&owned_fd);
+    (|| -> Result<Vec<FirewallRule>> {
         let mut count_request = pfvar::PfiocRule {
             anchor: anchor_bytes(),
             ..Default::default()
@@ -826,11 +842,7 @@ fn read_anchor_rules() -> Result<Vec<FirewallRule>> {
             }
         }
         Ok(rules)
-    })();
-    unsafe {
-        libc::close(fd);
-    }
-    result
+    })()
 }
 
 impl FirewallProvider for DarwinBackend {
@@ -1014,6 +1026,48 @@ mod tests {
                 Some(rule),
                 "round trip for {rule:?}"
             );
+        }
+    }
+
+    #[test]
+    fn transaction_failure_paths_preserve_original_error() {
+        use TransactionStep::{Apply, Begin, Rollback};
+
+        for fail_at in [None, Some(Begin), Some(Apply)] {
+            for rollback_fails in [false, true] {
+                let mut calls = Vec::new();
+                let result = run_transaction(|step| {
+                    calls.push(step);
+                    if Some(step) == fail_at {
+                        Err(Error::Platform(PlatformErrorCode::Darwin(5)))
+                    } else if step == Rollback && rollback_fails {
+                        Err(Error::Platform(PlatformErrorCode::Darwin(6)))
+                    } else {
+                        Ok(())
+                    }
+                });
+                match fail_at {
+                    None => {
+                        assert!(result.is_ok());
+                        assert_eq!(calls, [Begin, Apply]);
+                    }
+                    Some(Begin) => {
+                        assert!(matches!(
+                            result,
+                            Err(Error::Platform(PlatformErrorCode::Darwin(5)))
+                        ));
+                        assert_eq!(calls, [Begin]);
+                    }
+                    Some(Apply) => {
+                        assert!(matches!(
+                            result,
+                            Err(Error::Platform(PlatformErrorCode::Darwin(5)))
+                        ));
+                        assert_eq!(calls, [Begin, Apply, Rollback]);
+                    }
+                    Some(Rollback) => unreachable!(),
+                }
+            }
         }
     }
 
