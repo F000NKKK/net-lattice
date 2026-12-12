@@ -20,7 +20,7 @@ keywords = ["networking", "netlink", "cross-platform", "systems", "os"]
 # workspace-wide number.
 [workspace.dependencies]
 # Temporary exact revision until the shared channel API is published.
-async-lattice = { git = "https://github.com/F000NKKK/async-lattice", rev = "a8f2c9c05f283e644abbd7afe2b9e5c43cecfa0a", version = "0.1.0" }
+async-lattice = { git = "https://github.com/F000NKKK/async-lattice", rev = "3f4dc4b7f4a0efb1318405fa3802df723058a591", version = "0.1.0" }
 net-lattice-core = { path = "crates/net-lattice-core", version = "2.0.0" }
 net-lattice-ip = { path = "crates/net-lattice-ip", version = "2.0.0" }
 
