@@ -196,6 +196,69 @@ mod tests {
     }
 
     #[test]
+    fn native_eof_releases_subscription_while_stream_remains_alive() {
+        struct Subscription(Arc<AtomicBool>);
+        impl Drop for Subscription {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let released = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = AsyncEventReceiver::<u8>::bounded();
+        let receiver = receiver.with_subscription(Subscription(Arc::clone(&released)));
+        let mut stream = from_async_receiver(receiver);
+        assert!(sender.send(7, || 0));
+        drop(sender);
+
+        assert_eq!(
+            futures::executor::block_on(stream.next()).unwrap().unwrap(),
+            7
+        );
+        assert!(!released.load(Ordering::Acquire));
+        assert!(futures::executor::block_on(stream.next()).is_none());
+        assert!(released.load(Ordering::Acquire));
+        assert!(matches!(stream.receiver, EventStreamReceiver::Ended(None)));
+        assert!(futures::executor::block_on(stream.next()).is_none());
+    }
+
+    #[test]
+    fn blocking_eof_releases_transport_without_waiting_for_worker_exit() {
+        let (sender, receiver) = bounded::<Result<u8>>(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let weak_stop = Arc::downgrade(&stop);
+        let (disconnected, disconnected_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            drop(sender);
+            disconnected.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        let mut stream = EventStream {
+            receiver: EventStreamReceiver::Blocking {
+                receiver,
+                stop,
+                worker: Some(worker),
+            },
+        };
+
+        disconnected_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        // Keep the worker alive beyond channel disconnection. Polling EOF
+        // must not join it, and the stream's stop owner must be gone.
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+        assert!(weak_stop.upgrade().is_none());
+        assert!(matches!(stream.receiver, EventStreamReceiver::Ended(Some(_))));
+        release.send(()).unwrap();
+        drop(stream);
+    }
+
+    #[test]
     fn dropping_a_sync_stream_joins_its_adapter_worker() {
         let (_sender, receiver) = EventReceiver::<u8>::bounded();
         drop(from_receiver(receiver));
