@@ -22,14 +22,9 @@
 //! Filters are evaluated within a sublayer in descending weight order
 //! (highest weight first), which this module uses to realize
 //! [`FirewallPolicy`]'s documented first-match-wins rule order: rule `i`
-//! (0-indexed) gets weight `min(255, rules.len() - i)`, clamped to a
-//! minimum of 1, and the default-verdict filter gets weight 0. **Only the
-//! first 255 rules in a policy are distinctly ordered** — WFP filter weight
-//! is a single byte; a 256th-or-later rule collapses to the same weight as
-//! the 255th and their *relative* order against each other (though not
-//! against the first 254) is no longer guaranteed. This is a real platform
-//! ceiling, not an oversight; policies this large are far outside this
-//! domain's kill-switch/allowlist intended use.
+//! (0-indexed) gets an explicit 64-bit weight equal to the remaining
+//! rule count, and the default-verdict filter gets weight 0. Distinct
+//! weights preserve ordering even for policies larger than 255 rules.
 //!
 //! All managed objects (provider, sublayer, filters) are added with the
 //! `PERSISTENT` flag so they survive process exit, matching the durability
@@ -358,15 +353,14 @@ fn build_rule_conditions(rule: &FirewallRule, is_v6: bool) -> Result<RuleConditi
 /// Computes this rule's WFP filter weight from its position in the policy's
 /// ordered rule list — see the module doc comment for the scheme and its
 /// 255-rule ceiling.
-fn rule_weight(index: usize, rule_count: usize) -> u8 {
-    let remaining = rule_count.saturating_sub(index);
-    remaining.clamp(1, u8::MAX as usize) as u8
+fn rule_weight(index: usize, rule_count: usize) -> u64 {
+    rule_count.saturating_sub(index).max(1) as u64
 }
 
-fn weight_value(weight: u8) -> FWP_VALUE0 {
+fn weight_value(weight: &mut u64) -> FWP_VALUE0 {
     FWP_VALUE0 {
-        r#type: FWP_UINT8,
-        Anonymous: FWP_VALUE0_0 { uint8: weight },
+        r#type: FWP_UINT64,
+        Anonymous: FWP_VALUE0_0 { uint64: weight },
     }
 }
 
@@ -390,7 +384,7 @@ fn display_data(name: &mut Vec<u16>) -> FWPM_DISPLAY_DATA0 {
 fn add_filter(
     engine: HANDLE,
     layer: GUID,
-    weight: u8,
+    mut weight: u64,
     action: FWPM_ACTION0,
     built: &RuleConditions,
 ) -> Result<()> {
@@ -404,7 +398,7 @@ fn add_filter(
         providerData: Default::default(),
         layerKey: layer,
         subLayerKey: SUBLAYER_KEY,
-        weight: weight_value(weight),
+        weight: weight_value(&mut weight),
         numFilterConditions: built.conditions.len() as u32,
         filterCondition: built.conditions.as_ptr() as *mut FWPM_FILTER_CONDITION0,
         action,
@@ -486,11 +480,11 @@ fn flush_layer(engine: HANDLE, layer: GUID) -> Result<()> {
 /// filter (not a caller-authored rule) or an unrecognized action type;
 /// every other unrecognized condition is skipped rather than failing the
 /// whole decode, so a future filter shape degrades gracefully.
-fn decode_filter(filter: &FWPM_FILTER0, direction: Direction) -> Option<(u8, FirewallRule)> {
-    if filter.weight.r#type != FWP_UINT8 {
+fn decode_filter(filter: &FWPM_FILTER0, direction: Direction) -> Option<(u64, FirewallRule)> {
+    if filter.weight.r#type != FWP_UINT64 {
         return None;
     }
-    let weight = unsafe { filter.weight.Anonymous.uint8 };
+    let weight = *unsafe { filter.weight.Anonymous.uint64.as_ref() }?;
     if weight == 0 {
         return None;
     }
@@ -575,7 +569,7 @@ fn read_layer_rules(
     engine: HANDLE,
     direction: Direction,
     is_v6: bool,
-) -> Result<Vec<(u8, FirewallRule)>> {
+) -> Result<Vec<(u64, FirewallRule)>> {
     let mut provider_key = PROVIDER_KEY;
     let layer = layer_key(direction, is_v6);
     let template = FWPM_FILTER_ENUM_TEMPLATE0 {
@@ -723,7 +717,7 @@ impl FirewallProvider for WindowsBackend {
         let engine = open_engine()?;
         let result = (|| -> Result<Vec<FirewallRule>> {
             let mut by_weight: std::collections::BTreeMap<
-                u8,
+                u64,
                 std::collections::HashSet<FirewallRule>,
             > = std::collections::BTreeMap::new();
             for (direction, is_v6) in ALL_LAYERS {
@@ -844,8 +838,11 @@ mod tests {
     }
 
     #[test]
-    fn rule_weight_clamps_at_u8_max_for_large_policies() {
-        assert_eq!(rule_weight(0, 1000), u8::MAX);
+    fn rule_weight_preserves_order_for_large_policies() {
+        assert_eq!(rule_weight(0, 1000), 1000);
+        for index in 0..999 {
+            assert!(rule_weight(index, 1000) > rule_weight(index + 1, 1000));
+        }
         assert_eq!(rule_weight(998, 1000), 2);
         assert_eq!(rule_weight(999, 1000), 1);
     }
@@ -950,8 +947,9 @@ mod tests {
 
         for (rule, is_v6) in cases {
             let built = build_rule_conditions(&rule, is_v6).expect("build conditions");
+            let mut weight = 7;
             let filter = FWPM_FILTER0 {
-                weight: weight_value(7),
+                weight: weight_value(&mut weight),
                 numFilterConditions: built.conditions.len() as u32,
                 filterCondition: built.conditions.as_ptr() as *mut FWPM_FILTER_CONDITION0,
                 action: wfp_action(rule.verdict),
@@ -964,8 +962,9 @@ mod tests {
 
     fn assert_filter_round_trip(rule: FirewallRule, is_v6: bool) {
         let built = build_rule_conditions(&rule, is_v6).expect("build conditions");
+        let mut weight = 7;
         let filter = FWPM_FILTER0 {
-            weight: weight_value(7),
+            weight: weight_value(&mut weight),
             numFilterConditions: built.conditions.len() as u32,
             filterCondition: built.conditions.as_ptr() as *mut FWPM_FILTER_CONDITION0,
             action: wfp_action(rule.verdict),
@@ -1024,8 +1023,9 @@ mod tests {
 
     #[test]
     fn decode_filter_accepts_unconditional_rules_with_null_conditions() {
+        let mut weight = 7;
         let filter = FWPM_FILTER0 {
-            weight: weight_value(7),
+            weight: weight_value(&mut weight),
             action: wfp_action(Verdict::Allow),
             ..Default::default()
         };
@@ -1037,8 +1037,9 @@ mod tests {
 
     #[test]
     fn decode_filter_rejects_missing_condition_storage() {
+        let mut weight = 7;
         let filter = FWPM_FILTER0 {
-            weight: weight_value(7),
+            weight: weight_value(&mut weight),
             action: wfp_action(Verdict::Allow),
             numFilterConditions: 1,
             ..Default::default()
@@ -1048,8 +1049,9 @@ mod tests {
 
     #[test]
     fn decode_filter_skips_the_weight_zero_default_verdict_filter() {
+        let mut weight = 0;
         let filter = FWPM_FILTER0 {
-            weight: weight_value(0),
+            weight: weight_value(&mut weight),
             action: wfp_action(Verdict::Deny),
             ..Default::default()
         };
