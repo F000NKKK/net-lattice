@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows WFP firewall policy rules now use unique 64-bit filter weights,
+  retaining first-match ordering for more than 255 rules. Live inspection
+  also accepts filters persisted with the former 8-bit weight encoding;
+  different legacy rules with the same clamped weight are all returned
+  rather than silently dropping all but one. The exact original order
+  among legacy rules whose stored weights collided cannot be recovered.
+- Windows WFP filter enumeration releases engine handles, enumeration
+  handles and filter pages on all normal/error paths; unconditional
+  filters with zero conditions no longer construct a slice from null.
+- macOS pf firewall mutations roll back the original transaction ticket
+  on failure and use owned file descriptors to prevent resource leaks.
+- Linux nftables policy installation consumes all Netlink acknowledgements
+  in each received datagram (including coalesced replies), validates their
+  framing and sequence numbers, and rejects malformed/interrupted kernel
+  rule dumps rather than accepting a truncated policy.
+
+### Tests
+
+- Added platform-specific firewall regression coverage for complete IPv4
+  and IPv6 prefix ranges, transport-port boundaries, Windows policy
+  ordering at 1000 rules, persistent 8-bit WFP weights, Darwin transaction
+  rollback failures, and malformed/coalesced Netlink acknowledgements.
+
+
 ## [2.0.0] - 2026-11-27
 
 ### Changed
