@@ -648,7 +648,7 @@ fn apply_policy(policy: &FirewallPolicy) -> Result<()> {
     let result = (|| -> Result<()> {
         ioctl_checked(fd, pfvar::DIOCXBEGIN, pfvar::as_ioctl_arg(&mut trans))?;
 
-        let apply = || -> Result<()> {
+        let mut apply = || -> Result<()> {
             let add = |rule: pfvar::PfRule| -> Result<()> {
                 let pool_ticket = begin_pool_ticket(fd)?;
                 let mut request = pfvar::PfiocRule {
