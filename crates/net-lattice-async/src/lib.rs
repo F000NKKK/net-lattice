@@ -30,11 +30,16 @@ use net_lattice_platform::{AsyncEventReceiver, EventReceiver};
 /// [`EventReceiver`]. Applications normally obtain this stream through
 /// `Lattice::watch_async` with Net Lattice's `async` feature.
 ///
+/// On end-of-stream, the transport and native subscription are released even
+/// if the finished stream is retained. The blocking adapter keeps only its
+/// join handle until drop.
 /// Implements [`Stream`].
 pub struct EventStream<E> {
     receiver: EventStreamReceiver<E>,
 }
 enum EventStreamReceiver<E> {
+    // Keep only the join handle after EOF; the queue and stop owner are gone.
+    Ended(Option<thread::JoinHandle<()>>),
     Blocking {
         receiver: Receiver<Result<E>>,
         stop: Arc<AtomicBool>,
@@ -109,31 +114,46 @@ impl<E> Stream for EventStream<E> {
     type Item = Result<E>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match &mut self.receiver {
+        let polled = match &mut self.receiver {
+            EventStreamReceiver::Ended(_) => return Poll::Ready(None),
             EventStreamReceiver::Blocking { receiver, .. } => receiver.poll_recv(cx),
             EventStreamReceiver::Native(receiver) => Pin::new(receiver).poll_recv(cx),
+        };
+        if matches!(polled, Poll::Ready(None)) {
+            let previous =
+                std::mem::replace(&mut self.receiver, EventStreamReceiver::Ended(None));
+            if let EventStreamReceiver::Blocking { worker, .. } = previous {
+                // EOF proves the producer disconnected, but its thread may
+                // still be unwinding. Do not join it from poll_next.
+                self.receiver = EventStreamReceiver::Ended(worker);
+            }
+            // Native subscription and buffered transport are released here.
         }
+        polled
     }
 }
 
 impl<E> Drop for EventStream<E> {
     fn drop(&mut self) {
-        if let EventStreamReceiver::Blocking {
-            receiver,
-            stop,
-            worker,
-        } = &mut self.receiver
-        {
-            stop.store(true, Ordering::Release);
-            // Disconnect before joining: a producer waiting for capacity
-            // must be released while the receiver field still exists.
-            receiver.close();
-            if let Some(worker) = worker.take()
-                && worker.thread().id() != thread::current().id()
-            {
-                // A waker may drop the stream on its own worker thread.
-                let _ = worker.join();
+        let worker = match &mut self.receiver {
+            EventStreamReceiver::Blocking {
+                receiver,
+                stop,
+                worker,
+            } => {
+                stop.store(true, Ordering::Release);
+                // Disconnect before joining a producer waiting for capacity.
+                receiver.close();
+                worker.take()
             }
+            EventStreamReceiver::Ended(worker) => worker.take(),
+            EventStreamReceiver::Native(_) => None,
+        };
+        if let Some(worker) = worker
+            && worker.thread().id() != thread::current().id()
+        {
+            // A waker may drop the stream on its own worker thread.
+            let _ = worker.join();
         }
     }
 }
