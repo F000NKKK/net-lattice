@@ -2918,7 +2918,9 @@ mod tests {
             .expect("create external test runtime");
         runtime.block_on(async {
             let backend = DarwinBackend::new().expect("open route socket inside runtime");
-            let interfaces = backend.interfaces().expect("read interfaces inside runtime");
+            let interfaces = backend
+                .interfaces()
+                .expect("read interfaces inside runtime");
             assert!(
                 interfaces.iter().any(|interface| interface.name == "lo0"),
                 "macOS loopback should remain visible inside a runtime"
