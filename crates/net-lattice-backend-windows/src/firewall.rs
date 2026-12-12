@@ -473,9 +473,8 @@ fn visit_layer_filters(
     loop {
         let mut page = FilterPage(std::ptr::null_mut());
         let mut returned = 0u32;
-        let status = unsafe {
-            FwpmFilterEnum0(engine, enumeration.handle, 128, &mut page.0, &mut returned)
-        };
+        let status =
+            unsafe { FwpmFilterEnum0(engine, enumeration.handle, 128, &mut page.0, &mut returned) };
         ok_or_platform_error(status)?;
         if returned == 0 {
             break;
@@ -486,8 +485,8 @@ fn visit_layer_filters(
         }
         for index in 0..returned as usize {
             let entry = unsafe { *page.0.add(index) };
-            let filter = unsafe { entry.as_ref() }
-                .ok_or_else(|| Error::Platform(wfp_error_code(13)))?;
+            let filter =
+                unsafe { entry.as_ref() }.ok_or_else(|| Error::Platform(wfp_error_code(13)))?;
             visit(filter);
         }
         if returned < 128 {
@@ -622,7 +621,6 @@ fn apply_policy(policy: &FirewallPolicy) -> Result<()> {
     ok_or_platform_error(status)?;
 
     let apply = || -> Result<()> {
-
         let mut provider_key = PROVIDER_KEY;
         let mut provider_name = wide_z("Net Lattice");
         let provider = FWPM_PROVIDER0 {
