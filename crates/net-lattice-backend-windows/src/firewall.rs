@@ -1201,6 +1201,52 @@ mod tests {
         assert!(backend.firewall_rules().unwrap().is_empty());
     }
 
+    /// Exercises the actual WFP engine with more than 255 caller rules,
+    /// multiple 128-filter enumeration pages per ALE layer, both address
+    /// families, and interleaved inbound/outbound order. All rules and the
+    /// default verdict are Allow, so the test cannot lock out its own CI
+    /// host even if interrupted.
+    #[test]
+    #[ignore]
+    fn large_firewall_policy_round_trips_through_the_engine() {
+        let _guard = firewall_test_guard();
+        let backend = WindowsBackend::new().expect("create backend");
+        struct ClearPolicyOnDrop<'a>(&'a WindowsBackend);
+        impl Drop for ClearPolicyOnDrop<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.clear_firewall_policy();
+            }
+        }
+        let _cleanup = ClearPolicyOnDrop(&backend);
+
+        let mut policy = FirewallPolicy::new(Verdict::Allow);
+        for index in 0..320u16 {
+            let direction = if index % 2 == 0 {
+                Direction::Inbound
+            } else {
+                Direction::Outbound
+            };
+            let protocol = if index % 3 == 0 {
+                Protocol::Tcp
+            } else {
+                Protocol::Udp
+            };
+            policy = policy.with_rule(
+                FirewallRule::new(direction, Verdict::Allow)
+                    .with_protocol(protocol)
+                    .with_port(PortRange::single(10_000 + index)),
+            );
+        }
+
+        backend
+            .set_firewall_policy(policy.clone())
+            .expect("install 320 allow rules");
+        assert_eq!(
+            backend.firewall_rules().expect("read 320 managed rules"),
+            policy.rules
+        );
+    }
+
     /// Requires running as Administrator; not run by default, same as this
     /// module's other privileged tests.
     ///
