@@ -305,9 +305,7 @@ fn send_batch(batch: nftnl::FinalizedBatch) -> Result<()> {
 /// omitted and could widen an Allow rule to match all protocols.
 fn validate_policy_rules(policy: &FirewallPolicy) -> Result<()> {
     for rule in &policy.rules {
-        if rule.port.is_some()
-            && !matches!(rule.protocol, Some(Protocol::Tcp | Protocol::Udp))
-        {
+        if rule.port.is_some() && !matches!(rule.protocol, Some(Protocol::Tcp | Protocol::Udp)) {
             return Err(Error::InvalidState);
         }
     }
@@ -834,7 +832,10 @@ mod tests {
                 rule = rule.with_protocol(protocol);
             }
             let policy = FirewallPolicy::new(Verdict::Deny).with_rule(rule);
-            assert!(matches!(validate_policy_rules(&policy), Err(Error::InvalidState)));
+            assert!(matches!(
+                validate_policy_rules(&policy),
+                Err(Error::InvalidState)
+            ));
         }
         for protocol in [Protocol::Tcp, Protocol::Udp] {
             let rule = FirewallRule::new(Direction::Outbound, Verdict::Deny)
