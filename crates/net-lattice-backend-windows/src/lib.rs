@@ -1691,7 +1691,7 @@ impl EventProvider for WindowsBackend {
                 AF_UNSPEC,
                 Some(route_change_callback),
                 state.cast(),
-                true,
+                1,
                 &mut route,
             )
         };
@@ -1708,7 +1708,7 @@ impl EventProvider for WindowsBackend {
                 AF_UNSPEC,
                 Some(interface_change_callback),
                 Some(state.cast()),
-                true,
+                1,
                 &mut interface,
             )
         };
@@ -1726,7 +1726,7 @@ impl EventProvider for WindowsBackend {
                 AF_UNSPEC,
                 Some(address_change_callback),
                 Some(state.cast()),
-                true,
+                1,
                 &mut address,
             )
         };
@@ -1923,7 +1923,7 @@ impl AsyncEventProvider for WindowsBackend {
                 AF_UNSPEC,
                 Some(tokio_route_change_callback),
                 state.cast(),
-                true,
+                1,
                 &mut route,
             )
         };
@@ -1939,7 +1939,7 @@ impl AsyncEventProvider for WindowsBackend {
                 AF_UNSPEC,
                 Some(tokio_interface_change_callback),
                 Some(state.cast()),
-                true,
+                1,
                 &mut interface,
             )
         };
@@ -1956,7 +1956,7 @@ impl AsyncEventProvider for WindowsBackend {
                 AF_UNSPEC,
                 Some(tokio_address_change_callback),
                 Some(state.cast()),
-                true,
+                1,
                 &mut address,
             )
         };
