@@ -24,7 +24,8 @@ native platform backends.
 
 This crate intentionally depends on `net-lattice-core`, not
 `net-lattice-model`. The facade binds provider associated types to the
-workspace's concrete domain model.
+workspace's concrete domain model. The optional `async` feature uses the
+shared `async-lattice` bounded event channel without selecting a runtime.
 
 > Application code normally uses the
 > [`net-lattice`](https://crates.io/crates/net-lattice) facade; backend

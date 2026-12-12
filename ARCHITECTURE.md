@@ -567,6 +567,9 @@ path: a Linux Netlink reader thread, Windows IP Helper callbacks, and the
 macOS PF_ROUTE reader thread write to a bounded,
 executor-independent channel. All native async transports use
 the same bounded delivery and resynchronization semantics as `EventReceiver`.
+The generic bounded queue, resync marker and wake registration are implemented
+by the shared `async-lattice` crate. Net Lattice retains its public event types,
+error mapping and native subscription ownership.
 
 ## State Model: Imperative and Declarative
 

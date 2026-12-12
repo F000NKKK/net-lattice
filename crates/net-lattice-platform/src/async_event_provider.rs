@@ -1,10 +1,9 @@
 use std::any::Any;
-use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 
-use net_lattice_core::Result;
+use async_lattice::runtime::channel::{Receiver, Sender, bounded_resync};
+use net_lattice_core::{Error, Result};
 
 /// Sender half of a bounded, executor-independent event channel.
 ///
@@ -14,8 +13,7 @@ use net_lattice_core::Result;
 /// resynchronization event is scheduled instead of allowing unbounded memory
 /// growth. The marker is delivered even if no later event arrives.
 pub struct AsyncEventSender<E> {
-    state: Arc<Mutex<Channel<E>>>,
-    terminal_error: Arc<Mutex<Option<net_lattice_core::Error>>>,
+    inner: Sender<E, Error>,
 }
 
 /// Event receiver that owns the native subscription which produces its events.
@@ -23,41 +21,21 @@ pub struct AsyncEventSender<E> {
 /// The subscription is dropped with the receiver, cancelling platform handles,
 /// tasks, or reader threads before their callback state can be freed.
 pub struct AsyncEventReceiver<E> {
-    state: Arc<Mutex<Channel<E>>>,
+    // Drop the receiver first, so subscription teardown sees disconnection.
+    inner: Receiver<E, Error>,
     subscription: Option<Box<dyn Any + Send>>,
-    terminal_error: Arc<Mutex<Option<net_lattice_core::Error>>>,
-}
-
-struct Channel<E> {
-    queue: VecDeque<E>,
-    sender_alive: bool,
-    receiver_alive: bool,
-    pending_resync: Option<E>,
-    generating_resync: bool,
-    waker: Option<Waker>,
 }
 
 impl<E> AsyncEventReceiver<E> {
     /// Creates a bounded transport using the same capacity as `EventReceiver`.
     pub fn bounded() -> (AsyncEventSender<E>, Self) {
-        let state = Arc::new(Mutex::new(Channel {
-            queue: VecDeque::new(),
-            sender_alive: true,
-            receiver_alive: true,
-            pending_resync: None,
-            generating_resync: false,
-            waker: None,
-        }));
-        let terminal_error = Arc::new(Mutex::new(None));
+        let (sender, receiver) =
+            bounded_resync(EventReceiverCapacity::VALUE, || Error::InvalidState);
         (
-            AsyncEventSender {
-                state: Arc::clone(&state),
-                terminal_error: Arc::clone(&terminal_error),
-            },
+            AsyncEventSender { inner: sender },
             Self {
-                state,
+                inner: receiver,
                 subscription: None,
-                terminal_error,
             },
         )
     }
@@ -73,126 +51,19 @@ impl<E> AsyncEventReceiver<E> {
 
     /// Polls the next event without tying the platform crate to a futures API.
     pub fn poll_recv(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<E>>> {
-        let mut state = self.state.lock().expect("event channel poisoned");
-        if let Some(event) = state.queue.pop_front() {
-            return Poll::Ready(Some(Ok(event)));
-        }
-        if let Some(event) = state.pending_resync.take() {
-            return Poll::Ready(Some(Ok(event)));
-        }
-        if state.sender_alive {
-            state.waker = Some(cx.waker().clone());
-            return Poll::Pending;
-        }
-        drop(state);
-        Poll::Ready(
-            self.terminal_error
-                .lock()
-                .expect("async event sender poisoned")
-                .take()
-                .map(Err),
-        )
+        Pin::new(&mut self.get_mut().inner).poll_recv(cx)
     }
 }
 
 impl<E> AsyncEventSender<E> {
     /// Attempts to enqueue an event without waiting for queue capacity.
     pub fn send(&self, event: E, resync: impl FnOnce() -> E) -> bool {
-        let mut state = self.state.lock().expect("event channel poisoned");
-        if !state.receiver_alive || !state.sender_alive {
-            return false;
-        }
-        // Another producer is constructing the marker outside the lock. Its
-        // marker covers this event too, preserving ordering without invoking
-        // caller code while holding the channel mutex.
-        if state.generating_resync {
-            return true;
-        }
-        if let Some(resync) = state.pending_resync.take() {
-            if state.queue.len() == EventReceiverCapacity::VALUE {
-                state.pending_resync = Some(resync);
-                return true;
-            }
-            state.queue.push_back(resync);
-        }
-        if state.queue.len() == EventReceiverCapacity::VALUE {
-            state.generating_resync = true;
-            drop(state);
-            let marker = std::panic::catch_unwind(std::panic::AssertUnwindSafe(resync));
-            let mut state = self.state.lock().expect("event channel poisoned");
-            state.generating_resync = false;
-            match marker {
-                Ok(marker) => {
-                    if !state.receiver_alive {
-                        return false;
-                    }
-                    state.pending_resync = Some(marker);
-                }
-                Err(panic) => {
-                    *self
-                        .terminal_error
-                        .lock()
-                        .expect("async event sender poisoned") =
-                        Some(net_lattice_core::Error::InvalidState);
-                    state.sender_alive = false;
-                    let waker = state.waker.take();
-                    drop(state);
-                    if let Some(waker) = waker {
-                        waker.wake();
-                    }
-                    std::panic::resume_unwind(panic);
-                }
-            }
-            let waker = state.waker.take();
-            drop(state);
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-            return true;
-        } else {
-            state.queue.push_back(event);
-        }
-        let waker = state.waker.take();
-        drop(state);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-        true
+        self.inner.send(event, resync)
     }
 
     /// Reports a terminal backend error if the consumer is still connected.
-    pub fn send_error(&self, error: net_lattice_core::Error) -> bool {
-        let state = self.state.lock().expect("event channel poisoned");
-        if !state.receiver_alive || !state.sender_alive {
-            return false;
-        }
-        drop(state);
-        *self
-            .terminal_error
-            .lock()
-            .expect("async event sender poisoned") = Some(error);
-        true
-    }
-}
-
-impl<E> Drop for AsyncEventSender<E> {
-    fn drop(&mut self) {
-        let mut state = self.state.lock().expect("event channel poisoned");
-        state.sender_alive = false;
-        let waker = state.waker.take();
-        drop(state);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
-
-impl<E> Drop for AsyncEventReceiver<E> {
-    fn drop(&mut self) {
-        self.state
-            .lock()
-            .expect("event channel poisoned")
-            .receiver_alive = false;
+    pub fn send_error(&self, error: Error) -> bool {
+        self.inner.send_error(error)
     }
 }
 
@@ -205,7 +76,10 @@ impl EventReceiverCapacity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     struct DropGuard(Arc<AtomicUsize>);
 
@@ -376,33 +250,6 @@ mod tests {
         assert!(sender.send(256, || 999));
         drop(receiver);
         assert!(!sender.send(257, || 999));
-    }
-
-    #[test]
-    #[should_panic(expected = "async event sender poisoned")]
-    fn poisoned_async_terminal_error_mutex_is_reported() {
-        let (sender, _receiver) = AsyncEventReceiver::<u32>::bounded();
-        let terminal_error = Arc::clone(&sender.terminal_error);
-        let _ = std::thread::spawn(move || {
-            let _guard = terminal_error.lock().unwrap();
-            panic!("poison async terminal error");
-        })
-        .join();
-        let _ = sender.send_error(net_lattice_core::Error::InvalidState);
-    }
-
-    #[test]
-    #[should_panic(expected = "async event sender poisoned")]
-    fn poisoned_async_receiver_mutex_is_reported() {
-        let (sender, mut receiver) = AsyncEventReceiver::<u32>::bounded();
-        let terminal_error = Arc::clone(&receiver.terminal_error);
-        let _ = std::thread::spawn(move || {
-            let _guard = terminal_error.lock().unwrap();
-            panic!("poison async receiver");
-        })
-        .join();
-        drop(sender);
-        let _ = poll(&mut receiver);
     }
 
     #[test]

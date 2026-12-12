@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Native async event delivery uses the shared `async-lattice` bounded
+  resynchronization channel; existing provider types and subscription
+  contracts remain unchanged.
+
 ### Fixed
 
 - Windows WFP firewall policy rules now use unique 64-bit filter weights,

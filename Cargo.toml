@@ -19,6 +19,8 @@ keywords = ["networking", "netlink", "cross-platform", "systems", "os"]
 # why each crate's version is independent rather than tied to a single
 # workspace-wide number.
 [workspace.dependencies]
+# Temporary exact revision until the shared channel API is published.
+async-lattice = { git = "https://github.com/F000NKKK/async-lattice", rev = "42870c9325bf941e975c0b7f096ed2d8bf8d3c20", version = "0.1.0" }
 net-lattice-core = { path = "crates/net-lattice-core", version = "2.0.0" }
 net-lattice-ip = { path = "crates/net-lattice-ip", version = "2.0.0" }
 

@@ -577,6 +577,9 @@ backend: reader Netlink в Linux, callbacks IP Helper Windows и reader PF_ROUTE
 macOS пишут в bounded channel, независимый
 от executor. Все нативные async transports имеют ту же
 семантику bounded delivery и resynchronization, что и `EventReceiver`.
+Общая ограниченная очередь, маркер восстановления и регистрация пробуждения
+реализованы в `async-lattice`. Net Lattice сохраняет публичные типы событий,
+отображение ошибок и владение нативной подпиской.
 
 ## Модель состояния: императивная и декларативная
 
