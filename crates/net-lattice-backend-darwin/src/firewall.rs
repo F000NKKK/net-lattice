@@ -1018,6 +1018,60 @@ mod tests {
     }
 
     #[test]
+    fn every_ipv6_prefix_has_exactly_the_expected_mask_bits() {
+        for prefix in 0..=128 {
+            let mask = ipv6_prefix_mask(prefix);
+            for bit in 0..128 {
+                assert_eq!(
+                    mask[bit / 8] & (0x80 >> (bit % 8)) != 0,
+                    (bit as u32) < prefix,
+                    "prefix {prefix}, bit {bit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_prefix_lengths_round_trip_in_both_directions() {
+        use net_lattice_ip::{Ipv4Address, Ipv6Address};
+
+        for direction in [Direction::Inbound, Direction::Outbound] {
+            for verdict in [Verdict::Allow, Verdict::Deny] {
+                for prefix in 0..=32 {
+                    let network = Network::V4(Ipv4Network::new(
+                        Ipv4Address::new(0, 0, 0, 0),
+                        Ipv4PrefixLength::new(prefix).unwrap(),
+                    ));
+                    let rule = FirewallRule::new(direction, verdict).with_remote(network);
+                    assert_eq!(decode_pf_rule(&build_pf_rule(&rule)), Some(rule));
+                }
+                for prefix in 0..=128 {
+                    let network = Network::V6(Ipv6Network::new(
+                        Ipv6Address::new([0; 8]),
+                        Ipv6PrefixLength::new(prefix).unwrap(),
+                    ));
+                    let rule = FirewallRule::new(direction, verdict).with_remote(network);
+                    assert_eq!(decode_pf_rule(&build_pf_rule(&rule)), Some(rule));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn port_boundaries_round_trip_for_tcp_and_udp() {
+        for direction in [Direction::Inbound, Direction::Outbound] {
+            for protocol in [Protocol::Tcp, Protocol::Udp] {
+                for (start, end) in [(0, 0), (1, 1), (65535, 65535), (0, 65535)] {
+                    let rule = FirewallRule::new(direction, Verdict::Allow)
+                        .with_protocol(protocol)
+                        .with_port(PortRange::new(start, end));
+                    assert_eq!(decode_pf_rule(&build_pf_rule(&rule)), Some(rule));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn decode_pf_rule_skips_the_default_verdict_catch_all_rule() {
         let catch_all = default_rule(Verdict::Deny);
         assert_eq!(decode_pf_rule(&catch_all), None);
