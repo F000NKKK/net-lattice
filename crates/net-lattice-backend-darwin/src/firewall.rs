@@ -635,52 +635,46 @@ fn begin_pool_ticket(fd: i32) -> Result<u32> {
 /// `DIOCXBEGIN`/`DIOCADDRULE`/`DIOCXCOMMIT` transaction.
 fn apply_policy(policy: &FirewallPolicy) -> Result<()> {
     let fd = open_pf()?;
+    let mut trans_entry = pfvar::PfiocTransE {
+        rs_num: pfvar::PF_RULESET_FILTER,
+        anchor: anchor_bytes(),
+        ticket: 0,
+    };
+    let mut trans = pfvar::PfiocTrans {
+        size: 1,
+        esize: size_of::<pfvar::PfiocTransE>() as i32,
+        array: &mut trans_entry,
+    };
     let result = (|| -> Result<()> {
-        let mut trans_entry = pfvar::PfiocTransE {
-            rs_num: pfvar::PF_RULESET_FILTER,
-            anchor: anchor_bytes(),
-            ticket: 0,
-        };
-        let mut trans = pfvar::PfiocTrans {
-            size: 1,
-            esize: size_of::<pfvar::PfiocTransE>() as i32,
-            array: &mut trans_entry,
-        };
         ioctl_checked(fd, pfvar::DIOCXBEGIN, pfvar::as_ioctl_arg(&mut trans))?;
 
-        let add = |rule: pfvar::PfRule| -> Result<()> {
-            let pool_ticket = begin_pool_ticket(fd)?;
-            let mut request = pfvar::PfiocRule {
-                ticket: trans_entry.ticket,
-                pool_ticket,
-                anchor: anchor_bytes(),
-                rule,
-                ..Default::default()
+        let apply = || -> Result<()> {
+            let add = |rule: pfvar::PfRule| -> Result<()> {
+                let pool_ticket = begin_pool_ticket(fd)?;
+                let mut request = pfvar::PfiocRule {
+                    ticket: trans_entry.ticket,
+                    pool_ticket,
+                    anchor: anchor_bytes(),
+                    rule,
+                    ..Default::default()
+                };
+                ioctl_checked(fd, pfvar::DIOCADDRULE, pfvar::as_ioctl_arg(&mut request))
             };
-            ioctl_checked(fd, pfvar::DIOCADDRULE, pfvar::as_ioctl_arg(&mut request))
+
+            for config in &policy.rules {
+                add(build_pf_rule(config))?;
+            }
+            add(default_rule(policy.default_verdict))?;
+
+            ioctl_checked(fd, pfvar::DIOCXCOMMIT, pfvar::as_ioctl_arg(&mut trans))
         };
 
-        for config in &policy.rules {
-            add(build_pf_rule(config))?;
+        let result = apply();
+        if result.is_err() {
+            let _ = ioctl_checked(fd, pfvar::DIOCXROLLBACK, pfvar::as_ioctl_arg(&mut trans));
         }
-        add(default_rule(policy.default_verdict))?;
-
-        ioctl_checked(fd, pfvar::DIOCXCOMMIT, pfvar::as_ioctl_arg(&mut trans))
+        result
     })();
-
-    if result.is_err() {
-        let mut trans_entry = pfvar::PfiocTransE {
-            rs_num: pfvar::PF_RULESET_FILTER,
-            anchor: anchor_bytes(),
-            ticket: 0,
-        };
-        let mut trans = pfvar::PfiocTrans {
-            size: 1,
-            esize: size_of::<pfvar::PfiocTransE>() as i32,
-            array: &mut trans_entry,
-        };
-        let _ = ioctl_checked(fd, pfvar::DIOCXROLLBACK, pfvar::as_ioctl_arg(&mut trans));
-    }
     unsafe {
         libc::close(fd);
     }
