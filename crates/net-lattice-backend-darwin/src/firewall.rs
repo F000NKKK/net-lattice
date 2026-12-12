@@ -635,9 +635,7 @@ fn begin_pool_ticket(fd: i32) -> Result<u32> {
 /// `quick` rule for `policy.default_verdict`, inside one
 /// `DIOCXBEGIN`/`DIOCADDRULE`/`DIOCXCOMMIT` transaction.
 /// Execute a transaction without losing the original failure if rollback fails.
-fn run_transaction<T>(
-    mut operation: impl FnMut(TransactionStep) -> Result<T>,
-) -> Result<T> {
+fn run_transaction<T>(mut operation: impl FnMut(TransactionStep) -> Result<T>) -> Result<T> {
     operation(TransactionStep::Begin)?;
     match operation(TransactionStep::Apply) {
         Ok(value) => Ok(value),
@@ -682,7 +680,11 @@ fn apply_policy(policy: &FirewallPolicy) -> Result<()> {
                     rule,
                     ..Default::default()
                 };
-                ioctl_checked(raw_fd, pfvar::DIOCADDRULE, pfvar::as_ioctl_arg(&mut request))
+                ioctl_checked(
+                    raw_fd,
+                    pfvar::DIOCADDRULE,
+                    pfvar::as_ioctl_arg(&mut request),
+                )
             };
             for config in &policy.rules {
                 add(build_pf_rule(config))?;
@@ -690,9 +692,11 @@ fn apply_policy(policy: &FirewallPolicy) -> Result<()> {
             add(default_rule(policy.default_verdict))?;
             ioctl_checked(raw_fd, pfvar::DIOCXCOMMIT, pfvar::as_ioctl_arg(&mut trans))
         }
-        TransactionStep::Rollback => {
-            ioctl_checked(raw_fd, pfvar::DIOCXROLLBACK, pfvar::as_ioctl_arg(&mut trans))
-        }
+        TransactionStep::Rollback => ioctl_checked(
+            raw_fd,
+            pfvar::DIOCXROLLBACK,
+            pfvar::as_ioctl_arg(&mut trans),
+        ),
     })
 }
 
