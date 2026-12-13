@@ -17,8 +17,10 @@
 ---
 
 > **Planned migration:** IP primitives are moving to [IP Lattice](https://github.com/F000NKKK/ip-lattice).
-> This crate remains supported until the replacement is implemented and verified.
-> Existing imports will become compatibility re-exports before formal deprecation.
+> This crate is scheduled for retirement in the coordinated architecture release.
+> Consumers will migrate directly to IP Lattice. No legacy compatibility facade
+> is planned. The existing implementation remains only until its replacement
+> and dependent migrations are ready.
 > See [the migration contract](../../PROTOCOL-MIGRATION.md).
 
 ## 📖 Overview

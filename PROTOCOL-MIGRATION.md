@@ -1,6 +1,6 @@
 # Lattice protocol ownership and migration contract
 
-Status: accepted architectural direction; implementation and compatibility checks pending.
+Status: accepted ecosystem-wide architecture-first release policy; implementation pending.
 The six new public repositories are separate workspaces, with one crate per
 protocol and a shared model only where there is a real cross-protocol concept.
 
@@ -49,11 +49,16 @@ into a lower-layer crate.
    Rust 1.100 / edition 2024 baseline. Preserve upstream copyright and license.
 2. Move MAC and IP value types with their existing behavior and tests.
    Add borrowed, mutable and owned packet views in the protocol-specific crates.
-3. Validate type identity via direct re-exports in old paths. Preserve public
-   signatures and serialization behavior; do not keep two canonical types.
-4. Only after the new implementation is verified, mark old APIs deprecated
-   with the replacement path. Keep compatibility shims until a planned
-   breaking release. No existing crate version or release tag is changed here.
+3. Switch all consumers directly to the new canonical types and protocol APIs.
+   Remove obsolete implementations, redundant crates and legacy import paths
+   once their replacements are verified. No compatibility-only crates, aliases,
+   conversion layers, feature flags or deprecation transition period.
+4. Classify each affected crate's release by its actual public API changes.
+   A breaking change requires a major release for stable crates; compatible
+   architectural changes receive a minor release. For pre-1.0 crates, use a
+   minor bump for breaking changes and document the instability boundary.
+   Upgrade the ecosystem together, in dependency order, after release gates pass.
+   No version or tag is changed by this documentation commit.
 5. Extract generic socket and TLS providers, QUIC and HTTP transport.
    DNS consumes these libraries rather than implementing a second network stack.
 6. Resume Tunnel 0.7/1.0 and Flow integration in the agreed priority order.
@@ -66,13 +71,31 @@ into a lower-layer crate.
 - Sans-I/O protocol state and Async Lattice execution contracts; no hidden
   runtime or blocking work on an async execution path.
 - Keep packet parsing bounds, fragmentation, checksums and wire-format
-  invariants explicit. Preserve existing behavior with regression tests.
+  invariants explicit. Test intended protocol behavior and document deliberate
+  semantic changes; do not preserve legacy behavior merely for compatibility.
 - Cross-platform CI (Linux, Windows, macOS), no-default-features and selected
   feature builds, rustfmt, clippy, rustdoc and dependency-tree checks.
 - No production Tokio dependency in migrated protocol libraries. Do not
   substitute an unchecked custom cryptographic implementation.
 - Direct main commits, no development branches or force-pushes.
 
-The migration notices are not yet compiler-level deprecations. They become
-real deprecations only after replacement crates exist and compatibility tests
-are green.
+## Release policy
+
+Architecture takes precedence over legacy compatibility. A source-incompatible
+change in a public re-export, trait implementation, exposed dependency type,
+feature contract, documented behavior or wire/storage format is a breaking
+change even when the facade name remains unchanged. Internal dependency
+replacement alone does not require a major bump when the public contract
+remains compatible.
+
+Maintain one implementation and one canonical type identity per concept.
+Do not retain obsolete APIs just to avoid a major release. Provide a migration
+guide mapping removed crates and symbols to their replacements rather than
+compatibility code. Coordinate manifests, tests and documentation across all
+twelve repositories; publish in topological dependency order. Do not remove
+code before its replacement and consuming migrations are ready. Previously
+published crate versions remain available for users pinned to older releases.
+
+This policy supersedes the earlier compatibility-re-export plan. The
+net-lattice-ip notice identifies a crate scheduled for retirement, not a
+promise of a permanent shim.
