@@ -16,6 +16,11 @@
 
 ---
 
+> **Planned migration:** IP primitives are moving to [IP Lattice](https://github.com/F000NKKK/ip-lattice).
+> This crate remains supported until the replacement is implemented and verified.
+> Existing imports will become compatibility re-exports before formal deprecation.
+> See [the migration contract](../../PROTOCOL-MIGRATION.md).
+
 ## 📖 Overview
 
 Strongly typed IPv4 and IPv6 primitives used by

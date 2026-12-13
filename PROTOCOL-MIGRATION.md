@@ -1,0 +1,78 @@
+# Lattice protocol ownership and migration contract
+
+Status: accepted architectural direction; implementation and compatibility checks pending.
+The six new public repositories are separate workspaces, with one crate per
+protocol and a shared model only where there is a real cross-protocol concept.
+
+## Canonical ownership
+
+| Owner | Common primitives |
+| --- | --- |
+| [Link Lattice](https://github.com/F000NKKK/link-lattice) | MAC address, EtherType, Ethernet frame, VLAN, ARP |
+| [IP Lattice](https://github.com/F000NKKK/ip-lattice) | IPv4/IPv6 addresses, canonical prefixes and networks, IP packet views, ICMPv4/v6, NDP |
+| [Transport Lattice](https://github.com/F000NKKK/transport-lattice) | TCP/UDP/SCTP, endpoints and port ranges, socket contracts, native OS adapters |
+| [TLS Lattice](https://github.com/F000NKKK/tls-lattice) | TLS/DTLS sessions and TLS configuration, verified cryptographic backends |
+| [QUIC Lattice](https://github.com/F000NKKK/quic-lattice) | QUIC packets, connections, streams, loss/congestion control |
+| [HTTP Lattice](https://github.com/F000NKKK/http-lattice) | URI/URL semantics, request/response, HTTP/1.1, HTTP/2, HTTP/3, HPACK/QPACK |
+| [Async Lattice](https://github.com/F000NKKK/async-lattice) | Generic I/O, timers, scheduling, queues and cancellation |
+
+Use std/core primitives directly when sufficient. Domain-name syntax and shared
+domain match predicates need a lightweight protocol-neutral owner: settle that
+boundary explicitly before migration, not in Ethernet or IP merely because
+domains eventually resolve to IP. DNS wire names (including non-hostname
+labels), DNSSEC canonicalization and DNS-specific precedence remain DNS concerns.
+
+## Initial inventory
+
+| Existing location | Migration destination |
+| --- | --- |
+| net-lattice-ip: Ipv4Address, Ipv6Address, Ipv4Network, Ipv6Network, Ipv4PrefixLength, Ipv6PrefixLength | IP Lattice |
+| net-lattice-model/address.rs: IpAddress, Network | IP Lattice, preserve family-safe semantics |
+| net-lattice-model/mac.rs: MacAddress | Link Lattice |
+| net-lattice-model/firewall.rs: reusable Protocol and PortRange | Transport Lattice, after semantic audit |
+| flow-lattice/src/lib.rs: IpPrefix | IP Lattice, preserve normalization and matching |
+| flow-lattice/src/lib.rs: DomainMatch | Shared domain predicates, after semantic audit |
+| dns-lattice-model/matcher.rs: DomainPattern, DomainMatcher | Evaluate shared domain representation; retain DNS precedence and DNS-specific behavior |
+| DNS transport and TLS adapters | Transport, TLS, QUIC, HTTP according to responsibility |
+
+Net Lattice retains interface/route/neighbor/firewall observed and desired OS
+state, mutation planning and native management. Flow retains ordered policy
+evaluation and application/routing decisions. DNS retains wire records,
+messages, DNSSEC, split-DNS, cache and upstream selection. Tunnel retains
+device lifecycle and TUN/TAP-specific policy and metadata. A generic selector
+or predicate can move; a domain-specific policy must not migrate wholesale
+into a lower-layer crate.
+
+## Migration order
+
+1. Initialize the new public workspaces on main, use MPL-2.0 and the existing
+   Rust 1.100 / edition 2024 baseline. Preserve upstream copyright and license.
+2. Move MAC and IP value types with their existing behavior and tests.
+   Add borrowed, mutable and owned packet views in the protocol-specific crates.
+3. Validate type identity via direct re-exports in old paths. Preserve public
+   signatures and serialization behavior; do not keep two canonical types.
+4. Only after the new implementation is verified, mark old APIs deprecated
+   with the replacement path. Keep compatibility shims until a planned
+   breaking release. No existing crate version or release tag is changed here.
+5. Extract generic socket and TLS providers, QUIC and HTTP transport.
+   DNS consumes these libraries rather than implementing a second network stack.
+6. Resume Tunnel 0.7/1.0 and Flow integration in the agreed priority order.
+
+## Non-negotiable gates
+
+- No cyclic dependencies. Pure protocol parsing must not require OS backends.
+- Borrow packet data; transfer owned buffers instead of unnecessary clones.
+  Small value types may remain Copy where this is useful and semantically safe.
+- Sans-I/O protocol state and Async Lattice execution contracts; no hidden
+  runtime or blocking work on an async execution path.
+- Keep packet parsing bounds, fragmentation, checksums and wire-format
+  invariants explicit. Preserve existing behavior with regression tests.
+- Cross-platform CI (Linux, Windows, macOS), no-default-features and selected
+  feature builds, rustfmt, clippy, rustdoc and dependency-tree checks.
+- No production Tokio dependency in migrated protocol libraries. Do not
+  substitute an unchecked custom cryptographic implementation.
+- Direct main commits, no development branches or force-pushes.
+
+The migration notices are not yet compiler-level deprecations. They become
+real deprecations only after replacement crates exist and compatibility tests
+are green.
