@@ -22,6 +22,61 @@ boundary explicitly before migration, not in Ethernet or IP merely because
 domains eventually resolve to IP. DNS wire names (including non-hostname
 labels), DNSSEC canonicalization and DNS-specific precedence remain DNS concerns.
 
+## Common workspace and backend architecture
+
+Net Lattice's model/platform/backend separation is the reference design for
+all Lattice workspaces. Apply it where the responsibility exists, rather
+than manufacturing empty crates or platform wrappers for pure algorithms.
+
+- `<layer>-lattice-core`: minimal shared errors and foundational contracts.
+- `<layer>-lattice-model`: canonical protocol-neutral value types for that
+  layer, with no platform or runtime dependencies.
+- `<layer>-lattice-<protocol>`: one independently usable crate per protocol;
+  wire parsing, encoding and protocol state machines, independent of OS I/O.
+- `<layer>-lattice-platform`: small provider traits, associated types,
+  capability contracts and asynchronous I/O boundaries. Follow Net Lattice's
+  separation of contract from concrete model wherever practical. Do not
+  introduce a second copy of Async Lattice's I/O or scheduling traits.
+- `<layer>-lattice-backend-linux`, `-windows`, `-darwin`: native platform
+  adapters only where OS-specific mechanisms are required. No cross-platform
+  backend crate may silently shell out, block an executor or select a
+  weaker implementation without the caller's consent.
+- `<layer>-lattice-backend-<engine>`: optional alternative implementations,
+  such as a verified TLS provider, QUIC engine or userspace packet stack.
+  These are distinct from native OS adapters; their names identify the engine.
+- `<layer>-lattice`: public facade, canonical model integration, explicit
+  backend injection and feature/target-gated default backend selection.
+
+Provider traits use associated types and generic dispatch by default.
+Use dynamic dispatch only at deliberate heterogeneous/plugin boundaries.
+Document buffer ownership, cancellation, deadlines, readiness, concurrency,
+error behavior and task ownership as part of each contract. Keep native
+capabilities explicit (query, do not assume); a weaker opt-in alternative
+must not advertise itself as native support. Expose a typed unsupported
+error rather than silently degrading.
+
+| Layer | Pure protocol crates | Backend boundary |
+| --- | --- | --- |
+| Link | Ethernet, VLAN, ARP | Frame I/O, native link access |
+| IP | IPv4, IPv6, ICMPv4/v6, NDP | Raw packet I/O and optional userspace IP processing |
+| Transport | TCP, UDP, SCTP | Native sockets or userspace transport engines |
+| TLS | TLS, DTLS contracts and model | Verified cryptographic/session engines |
+| QUIC | QUIC wire/state/stream contracts | QUIC engine over an injected UDP provider |
+| HTTP | HTTP/1.1, HTTP/2, HTTP/3, HPACK, QPACK | Stream or QUIC providers; optional HTTP engines |
+
+Pure protocol crates do not need three OS-specific counterparts. TLS, QUIC
+and HTTP should reuse lower-layer transport backends rather than reimplement
+Linux/Windows/Darwin socket handling. Net Lattice owns OS network
+configuration; Tunnel Lattice owns native tunnel device management. Do not
+duplicate those responsibilities in the new protocol workspaces.
+
+Every backend implements the same applicable contract test suite. Run it
+on each supported native target; verify capability reporting and unsupported
+operations, cancellation, resource lifetime and buffer ownership. Keep
+protocol tests independent of real sockets where possible, and add loopback
+and native integration tests to verify the adapter boundary. The facade
+must permit replacement of the backend without changes to protocol logic.
+
 ## Initial inventory
 
 | Existing location | Migration destination |
