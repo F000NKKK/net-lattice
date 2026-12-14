@@ -1,5 +1,9 @@
 # Net Lattice agent workflow
 
+## Shared engineering standard
+
+Read [RULES.md](RULES.md) before any change. It defines the common Lattice / Materia architecture, borrowing-first ownership, zero-copy memory paths, performance evidence, and documentation conventions. Retain the repository-specific workflow and resolve conflicts explicitly. The standard does not authorize an API break or a release.
+
 This file is the repository entry point for Codex and collaborating agents.
 Before changing anything, read:
 
