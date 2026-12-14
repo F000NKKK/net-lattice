@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use net_lattice_core::{Error, PlatformErrorCode, Result};
-use net_lattice_model::event::{Event, EventFilter};
+use net_lattice_model::event::{Event, EventDomain, EventFilter};
 #[cfg(feature = "async")]
 use net_lattice_platform::AsyncEventSender;
 use net_lattice_platform::EventSender;
@@ -72,24 +72,30 @@ fn platform(error: io::Error) -> Error {
     Error::Platform(PlatformErrorCode::Linux(error.raw_os_error().unwrap_or(0)))
 }
 
-fn subscribe() -> Result<Socket> {
+fn selected_groups(filter: &EventFilter) -> impl Iterator<Item = u32> + '_ {
+    [
+        (EventDomain::Interface, libc::RTNLGRP_LINK),
+        (EventDomain::Neighbor, libc::RTNLGRP_NEIGH),
+        (EventDomain::Route, libc::RTNLGRP_IPV4_ROUTE),
+        (EventDomain::Route, libc::RTNLGRP_IPV6_ROUTE),
+        (EventDomain::Address, libc::RTNLGRP_IPV4_IFADDR),
+        (EventDomain::Address, libc::RTNLGRP_IPV6_IFADDR),
+    ]
+    .into_iter()
+    .filter_map(|(domain, group)| filter.selects_domain(domain).then_some(group))
+}
+
+fn subscribe(filter: &EventFilter) -> Result<Socket> {
     let mut socket = Socket::new(NETLINK_ROUTE).map_err(platform)?;
     socket.bind_auto().map_err(platform)?;
-    for group in [
-        libc::RTNLGRP_LINK,
-        libc::RTNLGRP_NEIGH,
-        libc::RTNLGRP_IPV4_ROUTE,
-        libc::RTNLGRP_IPV6_ROUTE,
-        libc::RTNLGRP_IPV4_IFADDR,
-        libc::RTNLGRP_IPV6_IFADDR,
-    ] {
+    for group in selected_groups(filter) {
         socket.add_membership(group).map_err(platform)?;
     }
     Ok(socket)
 }
 
 pub(crate) fn start(filter: EventFilter, sink: Sink) -> Result<Watch> {
-    let socket = subscribe()?;
+    let socket = subscribe(&filter)?;
     // SAFETY: eventfd has no pointer arguments and yields a new descriptor.
     let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     if fd < 0 {
@@ -206,7 +212,7 @@ pub(crate) fn start_async(
 ) -> Result<impl Send + 'static> {
     use async_lattice::executor::TaskSpawner;
 
-    let socket = subscribe()?;
+    let socket = subscribe(&filter)?;
     let fd = socket.as_raw_fd();
     // SAFETY: fd is live; fcntl uses no pointer arguments for these commands.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -315,6 +321,24 @@ mod tests {
     use net_lattice_platform::EventReceiver;
     use rtnetlink::packet_core::NetlinkHeader;
     use rtnetlink::packet_route::link::LinkMessage;
+
+    #[test]
+    fn only_selected_native_multicast_groups_are_joined() {
+        assert_eq!(selected_groups(&EventFilter::none()).count(), 0);
+        assert_eq!(
+            selected_groups(&EventFilter::none().routes()).collect::<Vec<_>>(),
+            [libc::RTNLGRP_IPV4_ROUTE, libc::RTNLGRP_IPV6_ROUTE]
+        );
+        assert_eq!(
+            selected_groups(&EventFilter::none().interfaces().neighbors()).collect::<Vec<_>>(),
+            [libc::RTNLGRP_LINK, libc::RTNLGRP_NEIGH]
+        );
+        assert_eq!(
+            selected_groups(&EventFilter::none().addresses()).collect::<Vec<_>>(),
+            [libc::RTNLGRP_IPV4_IFADDR, libc::RTNLGRP_IPV6_IFADDR]
+        );
+        assert_eq!(selected_groups(&EventFilter::ALL).count(), 6);
+    }
 
     #[test]
     fn malformed_notifications_request_resynchronization() {

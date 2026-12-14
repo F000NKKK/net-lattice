@@ -916,7 +916,8 @@ impl EventProvider for LinuxBackend {
     /// Opens a *second*, independent Netlink socket subscribed to the
     /// `RTNLGRP_LINK`/`RTNLGRP_NEIGH`/`RTNLGRP_IPV4_ROUTE`/
     /// `RTNLGRP_IPV6_ROUTE`/`RTNLGRP_IPV4_IFADDR`/`RTNLGRP_IPV6_IFADDR`
-    /// multicast groups using a socket separate from control requests. One
+    /// multicast groups selected by the filter, using a socket separate from
+    /// control requests. An empty filter opens no subscription. One
     /// background thread reads notifications until the receiver is dropped.
     ///
     /// DNS resolver configuration changes (`/etc/resolv.conf`) have no
@@ -927,6 +928,9 @@ impl EventProvider for LinuxBackend {
     }
     fn watch_filtered(&self, filter: Self::EventFilter) -> Result<EventReceiver<Self::Event>> {
         let (sender, receiver) = EventReceiver::bounded();
+        if filter.is_empty() {
+            return Ok(receiver.with_subscription(sender));
+        }
         let watch = monitor::start(filter, monitor::Sink::Sync(sender))?;
         Ok(receiver.with_subscription(watch))
     }
@@ -949,6 +953,9 @@ impl AsyncEventProvider for LinuxBackend {
 
     fn watch_async(&self, filter: Self::EventFilter) -> Result<AsyncEventReceiver<Self::Event>> {
         let (sender, receiver) = AsyncEventReceiver::bounded();
+        if filter.is_empty() {
+            return Ok(receiver.with_subscription(sender));
+        }
         if let Some(runtime) = &self.runtime {
             let watch = monitor::start_async(filter, monitor::Sink::Async(sender), runtime)?;
             return Ok(receiver.with_subscription(watch));
@@ -1253,6 +1260,19 @@ mod tests {
     /// The feature-gated provider opens the same native Netlink multicast
     /// subscription, but delivers it through the runtime-independent transport used
     /// by `Lattice::watch_async`.
+    #[cfg(feature = "async")]
+    #[test]
+    fn empty_backend_watch_does_not_schedule_native_work() {
+        let runtime = async_lattice::native::Runtime::new().unwrap();
+        let backend = LinuxBackend::with_runtime(runtime.handle()).unwrap();
+        let sync = backend.watch_filtered(EventFilter::none()).unwrap();
+        assert_eq!(sync.try_recv().unwrap(), None);
+        let mut asynchronous = backend.watch_async(EventFilter::none()).unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::pin::Pin::new(&mut asynchronous).poll_recv(&mut cx).is_pending());
+        assert_eq!(runtime.task_count(), 0);
+    }
+
     #[cfg(feature = "async")]
     #[test]
     fn watch_async_opens_a_real_netlink_subscription() {
