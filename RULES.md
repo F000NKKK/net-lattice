@@ -138,6 +138,131 @@ decision, not a preferred spelling of a loop.
   copies and retained ownership; do not assume an iterator is faster than
   an equivalent loop or that every consuming iterator allocates.
 
+## Public API and module boundaries
+
+- Design from the caller's use case and domain invariants, not from the
+  current fields or implementation. Use validated constructors and private
+  fields for invariant-bearing types. Public fields are appropriate for
+  transparent configuration or records whose fields need no coupled
+  validation. Separate observed state, desired intent and operation results
+  when their semantics differ.
+- Use the narrowest visibility that serves the consumer: private by default,
+  then pub(super) or pub(crate), and pub only for intentional contracts.
+  Keep lib.rs as the crate entry point and module/re-export map; group
+  implementation by cohesive responsibility. Split files when that improves
+  navigation or review, not merely to satisfy symmetry. Respect existing
+  repository-specific size limits.
+- Give stable public paths to canonical types using re-exports. Avoid
+  accidental public API from broad glob re-exports; an intentional facade
+  re-export of an established component is valid. Do not expose implementation
+  details, feature-disabled internals or backend types through portable APIs.
+- Name functions by effect and ownership: as_* borrows a view, to_* usually
+  constructs a representation, into_* consumes the receiver; try_* indicates
+  a fallible conversion where appropriate. Follow established Rust conventions
+  and existing API semantics rather than mechanically renaming public items.
+- Use standard traits and types when their semantics fit. Newtypes express
+  real invariants, units or identity; aliases share an existing type. Do not
+  add wrapper or conversion types merely to make a local namespace uniform.
+  Document lifetime, order, effects, complexity where material, failure,
+  cancellation and resource ownership in public rustdoc.
+- Review SemVer before changing signatures, fields, variants, trait bounds,
+  required methods, feature gates, re-export paths or auto-trait behavior.
+  Consider #[non_exhaustive] for new intentionally extensible types, not as
+  a retroactive compatibility fix. Existing published contracts and ADRs
+  take precedence over stylistic normalization.
+
+## Traits, generics and dispatch
+
+- Define a trait for a meaningful behavioral contract, provider port or
+  replaceable implementation, not for every concrete struct. Separate
+  inspection, mutation and optional capabilities where consumers or
+  permissions differ. Document required invariants and conformance tests.
+- Use associated types for implementation-selected types that are fixed for
+  that trait implementation (e.g. observed Route or owned Storage). Use a
+  generic trait parameter for a genuinely caller-selectable relationship
+  where multiple implementations per type are useful. Use method generics
+  for operation-specific variability. Do not introduce a type parameter or
+  trait bound that the contract does not need.
+- Prefer concrete values for closed semantics and static dispatch (generics
+  or impl Trait) for portable providers and hot paths. Use enums for a
+  finite, domain-relevant set of alternatives. Use dyn Trait when runtime
+  substitution, heterogeneous storage or an explicit erasure boundary
+  requires it; borrowing &dyn Trait does not itself allocate.
+- Decide whether a trait needs dyn compatibility before publishing it.
+  Return-position impl Trait in traits or async methods may be appropriate
+  for static dispatch; if dynamic dispatch is required, design an explicit
+  compatible adapter or future representation. Do not box every future or
+  iterator by default. Assess monomorphization, code size and compile cost
+  alongside dispatch and allocation overhead.
+- Add Send, Sync, 'static, Clone, Copy, Default or Unpin bounds only where
+  the actual operation or concurrency contract requires them. Use independent
+  lifetimes for unrelated inputs and tie returned views to their real owner.
+  Do not force 'static by copying input when a scoped borrow is sufficient.
+- A provider default method must implement valid semantics for all intended
+  implementations. Do not silently report success, invent capabilities or
+  route an async operation through blocking I/O. Distinguish unsupported
+  operations from unavailable capabilities and transient errors.
+
+## Storage and shared ownership decisions
+
+| Representation | Appropriate use |
+| --- | --- |
+| &T, &[T], &str | Borrowed inspection or contiguous views |
+| &mut T, &mut [T] | Exclusive validated mutation |
+| T, small Copy values | Transfer of ownership or inexpensive value semantics |
+| Vec<T>, String | Owned growable storage |
+| Box<T>, Box<[T]>, Box<str> | Exclusive heap ownership or fixed-size owned data |
+| Cow<'a, T> | Genuine borrowed-or-owned path, with explicit promotion cost |
+| Rc<T> | Shared ownership confined to one thread |
+| Arc<T> | Independent shared lifetimes, potentially across threads |
+| dyn Trait / Box<dyn Trait> | Runtime polymorphism; box only when ownership/representation requires it |
+
+- Do not use Arc as a default substitute for lifetimes or move semantics.
+  Its reference counting and retained backing storage have a cost. Arc
+  does not make arbitrary interior mutation thread-safe. Add a lock only
+  for a real synchronization invariant; keep critical sections bounded.
+- Prefer exclusive ownership for buffers and leases. Share immutable storage
+  when independent lifetimes require it; do not copy payload bytes just to
+  satisfy a layer boundary. Use Arc::clone explicitly for shared handles
+  when it clarifies the cost; do not ban semantic Clone implementations.
+- Size buffers, queues and caches by explicit resource limits. Reuse storage
+  when meaningful; distinguish visible length, allocated capacity and
+  retained backing memory. Do not promise allocation-free behavior for
+  constructors or conversions merely because steady-state traversal borrows.
+- Do not hold a synchronous lock guard across await or invoke arbitrary
+  external callbacks while holding an internal lock unless a reviewed
+  contract explicitly requires it and establishes safety/progress. Prefer
+  ownership transfer or short-lived access; document cancellation and
+  final reclamation.
+
+## Error and failure contracts
+
+- Choose typed errors at the layer that owns the failure semantics. Keep
+  validation, malformed input, unsupported capability, transient I/O,
+  permission, cancellation, timeout, EOF and partial completion distinct
+  where the caller must act differently. Option models ordinary absence
+  only when the contract does not need a reason.
+- Keep portable domain errors independent of OS types. At provider
+  boundaries normalize native failures into the established error contract
+  while retaining platform-tagged codes or sources for diagnostics where
+  supported. Standard io::Error is appropriate for established I/O contracts;
+  do not impose one universal ecosystem error enum or new wrapper per call.
+- Preserve meaningful error sources across adapters and avoid string
+  matching for control flow. Use Display/Error and From only where the
+  mapping is semantically correct. Avoid lossy generic conversion solely
+  to shorten propagation with ?.
+- Treat invalid external input and expected operational failure as Result
+  or another explicit outcome, not panic. Assertions/expect are reserved
+  for documented internal invariants or explicit panicking APIs; unsafe
+  preconditions cannot depend on debug-only assertions.
+- Define ownership on failure, including whether inputs are returned,
+  consumed or partially committed. Prefer returning reusable ownership
+  when practical; document exceptions. Never silently retry a non-idempotent
+  effect, discard a partial result or promise rollback that is not provided.
+- Document retryability, cancellation and progress at I/O/transaction
+  boundaries. Test error mapping, invalid input, unchanged state on rejected
+  validation, and cleanup or compensation after partial effects where applicable.
+
 ## Development and verification
 
 - Inspect existing source, tests, manifests, architecture and active task before
