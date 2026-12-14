@@ -199,10 +199,10 @@ net-lattice = "2.0"
 # net-lattice = { version = "2.0", features = ["async"] }
 ```
 
-`async` — единственная feature. Она добавляет watcher в виде
-`futures::Stream` и не выбирает async-runtime для вызывающего кода. Транспорт
-async-событий и Linux backend не зависят от Tokio. На Linux для сборки также
-нужны dev-пакеты `libmnl` и `libnftnl`; см. [настройку Linux](#linux).
+Фича `async` добавляет подписку в виде `futures::Stream` на каналах Async Lattice
+и не выбирает рантайм за вызывающий код. В зависимостях проекта нет Tokio
+и `async-io`, в том числе у тестов бэкендов. На Linux для сборки также нужны
+dev-пакеты `libmnl` и `libnftnl`; см. [настройку Linux](#linux).
 
 ## 🎓 Быстрый старт
 

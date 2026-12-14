@@ -1230,7 +1230,7 @@ struct WindowsWatchState {
 }
 
 #[cfg(feature = "async")]
-struct WindowsTokioWatchState {
+struct WindowsAsyncWatchState {
     sender: AsyncEventSender<Event>,
     filter: EventFilter,
 }
@@ -1269,18 +1269,18 @@ impl Drop for WindowsWatch {
 /// Async counterpart to [`WindowsWatch`]. It owns the registration handles
 /// and callback state for as long as the async receiver remains alive.
 #[cfg(feature = "async")]
-struct WindowsTokioWatch {
-    state: *mut WindowsTokioWatchState,
+struct WindowsAsyncWatch {
+    state: *mut WindowsAsyncWatchState,
     route: HANDLE,
     interface: HANDLE,
     address: HANDLE,
 }
 
 #[cfg(feature = "async")]
-unsafe impl Send for WindowsTokioWatch {}
+unsafe impl Send for WindowsAsyncWatch {}
 
 #[cfg(feature = "async")]
-impl Drop for WindowsTokioWatch {
+impl Drop for WindowsAsyncWatch {
     fn drop(&mut self) {
         unsafe {
             WindowsWatch::cancel(self.route);
@@ -1397,13 +1397,13 @@ impl RegistrationReadiness {
 }
 
 /// Registration-readiness signals keyed by the raw `WindowsWatchState`/
-/// `WindowsTokioWatchState` pointer passed to IP Helper as the notification
+/// `WindowsAsyncWatchState` pointer passed to IP Helper as the notification
 /// callback context (all three registrations in one `watch_filtered`/
 /// `watch_async` call share the same context pointer). A module-level map
 /// keyed by that pointer's address lets the `route_change_callback`/
 /// `interface_change_callback`/`address_change_callback` family (and their
-/// Tokio counterparts) signal readiness without adding a field to
-/// `WindowsWatchState`/`WindowsTokioWatchState` themselves — those structs
+/// async counterparts) signal readiness without adding a field to
+/// `WindowsWatchState`/`WindowsAsyncWatchState` themselves — those structs
 /// are also constructed directly by this module's deterministic fixture
 /// tests, which never exercise `MibInitialNotification` and should not need
 /// to know about registration bookkeeping that only applies to a real IP
@@ -1437,7 +1437,7 @@ fn unregister_readiness(context: *const c_void) {
         .remove(&(context as usize));
 }
 
-/// Called from every callback (sync and Tokio) when
+/// Called from every callback (sync and async) when
 /// `NotificationType == MibInitialNotification`. Looks up `context`'s
 /// tracker, if any is currently registered, and signals it. A miss is not
 /// an error: it means either registration already finished (the tracker
@@ -1554,7 +1554,7 @@ unsafe extern "system" fn address_change_callback(
 }
 
 #[cfg(feature = "async")]
-unsafe extern "system" fn tokio_route_change_callback(
+unsafe extern "system" fn async_route_change_callback(
     context: *const c_void,
     row: *const MIB_IPFORWARD_ROW2,
     notification: MIB_NOTIFICATION_TYPE,
@@ -1569,7 +1569,7 @@ unsafe extern "system" fn tokio_route_change_callback(
     if row.is_null() {
         return;
     }
-    let state = unsafe { &*(context.cast::<WindowsTokioWatchState>()) };
+    let state = unsafe { &*(context.cast::<WindowsAsyncWatchState>()) };
     let corrected = corrected_route_notification_row(unsafe { &*row });
     if let Ok(Some(route)) = row_to_route(&corrected) {
         let event = Event::Route {
@@ -1583,7 +1583,7 @@ unsafe extern "system" fn tokio_route_change_callback(
 }
 
 #[cfg(feature = "async")]
-unsafe extern "system" fn tokio_interface_change_callback(
+unsafe extern "system" fn async_interface_change_callback(
     context: *const c_void,
     row: *const windows::Win32::NetworkManagement::IpHelper::MIB_IPINTERFACE_ROW,
     notification: MIB_NOTIFICATION_TYPE,
@@ -1598,7 +1598,7 @@ unsafe extern "system" fn tokio_interface_change_callback(
     if row.is_null() {
         return;
     }
-    let state = unsafe { &*(context.cast::<WindowsTokioWatchState>()) };
+    let state = unsafe { &*(context.cast::<WindowsAsyncWatchState>()) };
     let event = Event::Interface {
         id: Id::new(unsafe { (*row).InterfaceIndex } as u64),
         kind: change_kind(notification),
@@ -1609,7 +1609,7 @@ unsafe extern "system" fn tokio_interface_change_callback(
 }
 
 #[cfg(feature = "async")]
-unsafe extern "system" fn tokio_address_change_callback(
+unsafe extern "system" fn async_address_change_callback(
     context: *const c_void,
     row: *const MIB_UNICASTIPADDRESS_ROW,
     notification: MIB_NOTIFICATION_TYPE,
@@ -1624,7 +1624,7 @@ unsafe extern "system" fn tokio_address_change_callback(
     if row.is_null() {
         return;
     }
-    let state = unsafe { &*(context.cast::<WindowsTokioWatchState>()) };
+    let state = unsafe { &*(context.cast::<WindowsAsyncWatchState>()) };
     let corrected = complete_address_notification_row(unsafe { &*row }, notification);
     if let Some(address) = row_to_interface_address(&corrected) {
         let event = Event::Address {
@@ -1898,7 +1898,7 @@ impl AdditionProvider for WindowsBackend {
 }
 
 /// Native async monitoring: IP Helper invokes the callbacks directly and the
-/// callbacks enqueue into a bounded Tokio transport without blocking a system
+/// callbacks enqueue into a bounded async transport without blocking a system
 /// callback thread.
 #[cfg(feature = "async")]
 impl AsyncEventProvider for WindowsBackend {
@@ -1910,7 +1910,7 @@ impl AsyncEventProvider for WindowsBackend {
             return Err(Error::Unsupported);
         }
         let (sender, receiver) = AsyncEventReceiver::bounded();
-        let state = Box::into_raw(Box::new(WindowsTokioWatchState { sender, filter }));
+        let state = Box::into_raw(Box::new(WindowsAsyncWatchState { sender, filter }));
         // Three registrations below, so three `MibInitialNotification`
         // confirmations are expected before this watcher is considered
         // live. See `RegistrationReadiness` for the full rationale.
@@ -1921,7 +1921,7 @@ impl AsyncEventProvider for WindowsBackend {
         let status = unsafe {
             NotifyRouteChange2(
                 AF_UNSPEC,
-                Some(tokio_route_change_callback),
+                Some(async_route_change_callback),
                 state.cast(),
                 1,
                 &mut route,
@@ -1937,7 +1937,7 @@ impl AsyncEventProvider for WindowsBackend {
         let status = unsafe {
             NotifyIpInterfaceChange(
                 AF_UNSPEC,
-                Some(tokio_interface_change_callback),
+                Some(async_interface_change_callback),
                 Some(state.cast()),
                 1,
                 &mut interface,
@@ -1954,7 +1954,7 @@ impl AsyncEventProvider for WindowsBackend {
         let status = unsafe {
             NotifyUnicastIpAddressChange(
                 AF_UNSPEC,
-                Some(tokio_address_change_callback),
+                Some(async_address_change_callback),
                 Some(state.cast()),
                 1,
                 &mut address,
@@ -1982,7 +1982,7 @@ impl AsyncEventProvider for WindowsBackend {
         }
         unregister_readiness(state.cast());
 
-        Ok(receiver.with_subscription(WindowsTokioWatch {
+        Ok(receiver.with_subscription(WindowsAsyncWatch {
             state,
             route,
             interface,
@@ -2110,18 +2110,20 @@ mod tests {
 
     #[test]
     fn synchronous_inspection_works_inside_a_runtime() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("create test runtime");
-        runtime.block_on(async {
-            let backend = WindowsBackend::new().expect("create backend inside runtime");
-            backend.routes().expect("read routes inside runtime");
-            backend
-                .interfaces()
-                .expect("read interfaces inside runtime");
-            backend.addresses().expect("read addresses inside runtime");
-            backend.neighbors().expect("read neighbors inside runtime");
-        });
+        let mut runtime =
+            async_lattice::native::Runtime::new().expect("create Async Lattice runtime");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        runtime
+            .block_on_until(deadline, async {
+                let backend = WindowsBackend::new().expect("create backend inside runtime");
+                backend.routes().expect("read routes inside runtime");
+                backend
+                    .interfaces()
+                    .expect("read interfaces inside runtime");
+                backend.addresses().expect("read addresses inside runtime");
+                backend.neighbors().expect("read neighbors inside runtime");
+            })
+            .expect("read-only snapshots finish under the Async Lattice runtime");
     }
 
     /// Serializes ignored native tests in this module. Each one mutates or

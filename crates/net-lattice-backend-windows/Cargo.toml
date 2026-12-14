@@ -24,4 +24,4 @@ net-lattice-platform = { workspace = true }
 windows = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+async-lattice = { workspace = true, features = ["windows"] }

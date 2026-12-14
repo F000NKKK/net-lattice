@@ -28,7 +28,4 @@ nftnl = { workspace = true }
 mnl = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread"] }
-futures = { workspace = true }
-rtnetlink = { workspace = true, features = ["tokio_socket"] }
-async-io = "2.6"
+async-lattice = { workspace = true, features = ["linux"] }

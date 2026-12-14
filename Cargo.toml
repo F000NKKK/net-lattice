@@ -34,7 +34,6 @@ net-lattice-async = { path = "crates/net-lattice-async", version = "2.0.0" }
 net-lattice = { path = "crates/net-lattice", version = "2.0.0" }
 
 bitflags = "2.13.2"
-tokio = { version = "1.53.1", features = ["rt"] }
 futures = "0.3.34"
 
 rtnetlink = { version = "0.24.0", default-features = false }

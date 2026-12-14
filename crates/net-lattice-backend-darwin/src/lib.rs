@@ -2295,7 +2295,7 @@ impl AdditionProvider for DarwinBackend {}
 
 /// PF_ROUTE is a blocking descriptor on macOS. The native source therefore
 /// stays on its dedicated reader thread, but writes directly to the bounded
-/// Tokio transport consumed by the async facade; there is no intermediate
+/// async transport consumed by the async facade; there is no intermediate
 /// synchronous `EventReceiver` or executor-blocking `recv` call.
 #[cfg(feature = "async")]
 impl AsyncEventProvider for DarwinBackend {
@@ -2908,29 +2908,31 @@ mod tests {
         );
     }
 
-    /// The synchronous inspection surface must not enter or create a Tokio
-    /// runtime: callers may already be inside their own current-thread
+    /// The synchronous inspection surface must not enter or create an executor
+    /// of its own: callers may already be inside their own current-thread
     /// executor. Keep this regression read-only and unprivileged.
     #[test]
     fn synchronous_inspection_works_inside_an_external_runtime() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("create external test runtime");
-        runtime.block_on(async {
-            let backend = DarwinBackend::new().expect("open route socket inside runtime");
-            let interfaces = backend
-                .interfaces()
-                .expect("read interfaces inside runtime");
-            assert!(
-                interfaces.iter().any(|interface| interface.name == "lo0"),
-                "macOS loopback should remain visible inside a runtime"
-            );
-            backend.addresses().expect("read addresses inside runtime");
-            backend.routes().expect("read routes inside runtime");
-            backend.neighbors().expect("read neighbors inside runtime");
-            backend.dns_config().expect("read DNS inside runtime");
-            drop(backend);
-        });
+        let mut runtime =
+            async_lattice::native::Runtime::new().expect("create Async Lattice runtime");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        runtime
+            .block_on_until(deadline, async {
+                let backend = DarwinBackend::new().expect("open route socket inside runtime");
+                let interfaces = backend
+                    .interfaces()
+                    .expect("read interfaces inside runtime");
+                assert!(
+                    interfaces.iter().any(|interface| interface.name == "lo0"),
+                    "macOS loopback should remain visible inside a runtime"
+                );
+                backend.addresses().expect("read addresses inside runtime");
+                backend.routes().expect("read routes inside runtime");
+                backend.neighbors().expect("read neighbors inside runtime");
+                backend.dns_config().expect("read DNS inside runtime");
+                drop(backend);
+            })
+            .expect("read-only snapshots finish under the Async Lattice runtime");
     }
 
     /// Keeps the runtime capability advertisement aligned with the provider

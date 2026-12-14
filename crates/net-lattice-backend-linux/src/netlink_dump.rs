@@ -218,12 +218,14 @@ mod tests {
         assert!(!decode(&other, 7, true, &mut false, &mut Vec::new()).unwrap());
         let ack = encode(NetlinkPayload::Error(ErrorMessage::default()), 7, 0);
         assert!(decode(&ack, 7, true, &mut false, &mut Vec::new()).unwrap());
-        let mut error = ErrorMessage::default();
-        error.code = std::num::NonZeroI32::new(-libc::EPERM);
-        let nack = encode(NetlinkPayload::Error(error), 7, 0);
-        assert!(
-            matches!(decode(&nack, 7, true, &mut false, &mut Vec::new()), Err(Error::Platform(PlatformErrorCode::Linux(code))) if code == -libc::EPERM)
-        );
+        for errno in [libc::EPERM, libc::ENOENT, libc::EACCES] {
+            let mut error = ErrorMessage::default();
+            error.code = std::num::NonZeroI32::new(-errno);
+            let nack = encode(NetlinkPayload::Error(error), 7, 0);
+            assert!(
+                matches!(decode(&nack, 7, true, &mut false, &mut Vec::new()), Err(Error::Platform(PlatformErrorCode::Linux(code))) if code == -errno)
+            );
+        }
     }
 
     #[test]

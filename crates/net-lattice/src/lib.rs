@@ -3869,7 +3869,7 @@ mod tests {
     /// unfiltered add notification, `lattice.watch_filtered(EventFilter::
     /// none().route(id))` for the selected removal notification, and, with
     /// the `async` feature, `lattice.watch_async` polled the same way the
-    /// backend crate's `tokio_route_event` helper polls its
+    /// backend crate's async event helper polls its
     /// `AsyncEventReceiver`. Obtains the watched id from the notification
     /// itself rather than assuming it, matching the backend-level test's
     /// approach. Uses `2001:db8:9::/64`, distinct from every other IPv6
@@ -4018,7 +4018,7 @@ mod tests {
 
     /// Polls an [`EventStream`] for up to 10 seconds looking for a
     /// `Event::Route` notification matching `id`, mirroring the backend
-    /// crate's `tokio_route_event` helper but for the facade's
+    /// crate's async event helper but for the facade's
     /// runtime-agnostic `EventStream` instead of a native
     /// `AsyncEventReceiver`.
     #[cfg(feature = "async")]

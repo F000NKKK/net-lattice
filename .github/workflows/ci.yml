@@ -76,6 +76,16 @@ jobs:
             fi
           done
 
+      - name: Check Net Lattice tests do not pull Tokio or async-io
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree=$(cargo tree --workspace --all-features --edges normal,build,dev --prefix none)
+          if printf '%s\n' "$tree" | grep -E '^(tokio(-[^ ]*)?|async-io) v'; then
+            echo "Unexpected Tokio or async-io dependency in the test graph" >&2
+            exit 1
+          fi
+
       - name: cargo clippy --workspace --all-targets --all-features -- -D warnings
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 

@@ -13,8 +13,6 @@
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 
-#[cfg(test)]
-use futures::TryStreamExt;
 use net_lattice_core::{Error, Id, PlatformErrorCode, Result};
 use net_lattice_model::dns::{DnsConfig, NewDnsConfig};
 use net_lattice_model::event::{ChangeKind, Event, EventFilter};
@@ -33,8 +31,6 @@ use net_lattice_platform::{
 };
 #[cfg(feature = "async")]
 use net_lattice_platform::{AsyncEventProvider, AsyncEventReceiver};
-#[cfg(test)]
-use rtnetlink::Handle;
 use rtnetlink::packet_route::RouteNetlinkMessage;
 use rtnetlink::packet_route::address::{AddressAttribute, AddressMessage};
 use rtnetlink::packet_route::link::{LinkAttribute, LinkFlags, LinkLayerType, LinkMessage, State};
@@ -50,52 +46,19 @@ mod netlink_dump;
 
 /// The Linux Netlink-backed implementation of Net Lattice's provider traits.
 pub struct LinuxBackend {
-    #[cfg(test)]
-    runtime: tokio::runtime::Runtime,
-    #[cfg(test)]
-    handle: Handle,
     dump: std::sync::Mutex<netlink_dump::DumpSocket>,
 }
 
 impl LinuxBackend {
     /// Connects to the kernel over Netlink in the current network namespace.
     pub fn new() -> Result<Self> {
-        #[cfg(test)]
-        let runtime =
-            tokio::runtime::Runtime::new().map_err(|err| Error::Platform(io_error_code(&err)))?;
-        // The native test fixtures still use rtnetlink to manage disposable
-        // interfaces. Production operations use the synchronous socket.
-        #[cfg(test)]
-        let handle = {
-            let _guard = runtime.enter();
-            let (connection, handle, _) =
-                rtnetlink::new_connection().map_err(|err| Error::Platform(io_error_code(&err)))?;
-            runtime.spawn(connection);
-            handle
-        };
         let dump = std::sync::Mutex::new(netlink_dump::DumpSocket::open()?);
-        Ok(Self {
-            #[cfg(test)]
-            runtime,
-            #[cfg(test)]
-            handle,
-            dump,
-        })
+        Ok(Self { dump })
     }
 }
 
 fn io_error_code(err: &std::io::Error) -> PlatformErrorCode {
     PlatformErrorCode::Linux(err.raw_os_error().unwrap_or(0))
-}
-
-#[cfg(test)]
-fn rtnetlink_error_code(err: &rtnetlink::Error) -> PlatformErrorCode {
-    match err {
-        rtnetlink::Error::NetlinkError(message) => {
-            PlatformErrorCode::Linux(message.code.map(i32::from).unwrap_or(0))
-        }
-        _ => PlatformErrorCode::Linux(0),
-    }
 }
 
 /// Maps an `RTM_NEWNEIGH`/`RTM_DELNEIGH` Netlink failure to a semantic
@@ -1115,21 +1078,23 @@ mod tests {
     fn network_reads_work_inside_a_runtime() {
         let _guard = kernel_test_guard();
         let backend = LinuxBackend::new().expect("open backend");
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("create test runtime");
-        runtime.block_on(async {
-            assert!(
-                backend
-                    .interfaces()
-                    .expect("read interfaces")
-                    .iter()
-                    .any(|iface| iface.name == "lo")
-            );
-            backend.addresses().expect("read addresses");
-            backend.neighbors().expect("read neighbors");
-            backend.routes().expect("read routes");
-        });
+        let mut runtime =
+            async_lattice::native::Runtime::new().expect("create Async Lattice runtime");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        runtime
+            .block_on_until(deadline, async {
+                assert!(
+                    backend
+                        .interfaces()
+                        .expect("read interfaces")
+                        .iter()
+                        .any(|iface| iface.name == "lo")
+                );
+                backend.addresses().expect("read addresses");
+                backend.neighbors().expect("read neighbors");
+                backend.routes().expect("read routes");
+            })
+            .expect("read-only snapshots finish under the Async Lattice runtime");
     }
 
     /// The advertised capabilities are the cross-platform contract exposed
@@ -1273,7 +1238,7 @@ mod tests {
     }
 
     /// The feature-gated provider opens the same native Netlink multicast
-    /// subscription, but delivers it through the Tokio-aware transport used
+    /// subscription, but delivers it through the runtime-independent transport used
     /// by `Lattice::watch_async`.
     #[cfg(feature = "async")]
     #[test]
@@ -1566,20 +1531,6 @@ mod tests {
                 .any(|attribute| matches!(attribute, NeighbourAttribute::LinkLayerAddress(_))),
             "RTM_DELNEIGH selection does not require NDA_LLADDR"
         );
-    }
-
-    // Pins today's raw errno passthrough only; per-errno semantic mapping (e.g. to a NotFound/PermissionDenied variant) is a separate cross-cutting decision out of scope for this slice.
-    #[test]
-    fn rtnetlink_error_code_passes_through_raw_errno_without_semantic_mapping() {
-        let mut enoent_message = rtnetlink::packet_core::ErrorMessage::default();
-        enoent_message.code = std::num::NonZeroI32::new(-2);
-        let enoent = rtnetlink::Error::NetlinkError(enoent_message);
-        assert_eq!(rtnetlink_error_code(&enoent), PlatformErrorCode::Linux(-2));
-
-        let mut eacces_message = rtnetlink::packet_core::ErrorMessage::default();
-        eacces_message.code = std::num::NonZeroI32::new(-13);
-        let eacces = rtnetlink::Error::NetlinkError(eacces_message);
-        assert_eq!(rtnetlink_error_code(&eacces), PlatformErrorCode::Linux(-13));
     }
 
     fn netlink_error_with_code(code: i32) -> Error {
@@ -2031,19 +1982,29 @@ mod tests {
         assert!(backend.remove_route(route).is_err());
     }
 
-    fn loopback_interface_index(backend: &LinuxBackend) -> u32 {
+    fn interface_index(backend: &LinuxBackend, name: &str) -> Option<u32> {
         backend
-            .runtime
-            .block_on(async {
-                let mut links = backend.handle.link().get().match_name("lo").execute();
-                links
-                    .try_next()
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|link| link.header.index)
-            })
-            .expect("this test environment has no `lo` interface")
+            .interfaces()
+            .expect("read the kernel links")
+            .into_iter()
+            .find(|interface| interface.name == name)
+            .map(|interface| interface.index)
+    }
+
+    fn loopback_interface_index(backend: &LinuxBackend) -> u32 {
+        interface_index(backend, "lo").expect("this test environment has no `lo` interface")
+    }
+
+    fn fixture_link_change(
+        backend: &LinuxBackend,
+        change: RouteNetlinkMessage,
+        flags: u16,
+    ) -> Result<()> {
+        backend
+            .dump
+            .lock()
+            .map_err(|_| Error::InvalidState)?
+            .change(change, flags)
     }
 
     /// A dedicated `dummy` interface for privileged neighbor-mutation tests.
@@ -2067,54 +2028,27 @@ mod tests {
     }
 
     impl<'a> DummyLinkFixture<'a> {
-        fn new(backend: &'a LinuxBackend, name: &str) -> Self {
-            let leftover = backend.runtime.block_on(async {
-                let mut links = backend.handle.link().get().match_name(name).execute();
-                links.try_next().await.ok().flatten()
-            });
-            if let Some(leftover) = leftover {
-                // Recover from an interrupted prior run before attempting to
-                // create a same-named interface.
-                let _ = backend.runtime.block_on(async {
-                    backend
-                        .handle
-                        .link()
-                        .del(leftover.header.index)
-                        .execute()
-                        .await
-                });
-            }
+        fn new(backend: &'a LinuxBackend, suffix: &str) -> Self {
+            use rtnetlink::packet_core::{NLM_F_CREATE, NLM_F_EXCL};
 
-            backend
-                .runtime
-                .block_on(async {
-                    backend
-                        .handle
-                        .link()
-                        .add(LinkDummy::new(name).build())
-                        .execute()
-                        .await
-                })
-                .expect(
-                    "failed to create the dummy test interface - are you running with CAP_NET_ADMIN?",
-                );
-
-            let index = backend
-                .runtime
-                .block_on(async {
-                    let mut links = backend.handle.link().get().match_name(name).execute();
-                    links.try_next().await.ok().flatten()
-                })
-                .map(|link| link.header.index)
+            let name = format!("nl{:08x}{suffix}", std::process::id());
+            fixture_link_change(
+                backend,
+                RouteNetlinkMessage::NewLink(LinkDummy::new(&name).build()),
+                NLM_F_CREATE | NLM_F_EXCL,
+            )
+            .expect(
+                "failed to create the dummy test interface - are you running with CAP_NET_ADMIN?",
+            );
+            let index = interface_index(backend, &name)
                 .expect("dummy test interface disappeared immediately after creation");
+            let fixture = Self { backend, index };
 
             let mut up = LinkMessage::default();
             up.header.index = index;
             up.header.change_mask = LinkFlags::Up;
             up.header.flags = LinkFlags::Up;
-            backend
-                .runtime
-                .block_on(async { backend.handle.link().set(up).execute().await })
+            fixture_link_change(backend, RouteNetlinkMessage::NewLink(up), 0)
                 .expect("failed to bring the dummy test interface up");
 
             // `RTM_NEWLINK`'s ACK confirms the kernel accepted the admin-up
@@ -2141,7 +2075,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
 
-            Self { backend, index }
+            fixture
         }
 
         fn index(&self) -> u32 {
@@ -2151,10 +2085,9 @@ mod tests {
 
     impl Drop for DummyLinkFixture<'_> {
         fn drop(&mut self) {
-            let _ = self
-                .backend
-                .runtime
-                .block_on(async { self.backend.handle.link().del(self.index).execute().await });
+            let mut link = LinkMessage::default();
+            link.header.index = self.index;
+            let _ = fixture_link_change(self.backend, RouteNetlinkMessage::DelLink(link), 0);
         }
     }
 
@@ -2437,7 +2370,7 @@ mod tests {
     fn add_then_remove_static_neighbor_round_trips_through_the_kernel() {
         let _guard = kernel_test_guard();
         let backend = LinuxBackend::new().expect("failed to open a Netlink connection");
-        let link = DummyLinkFixture::new(&backend, "nl-test-arp0");
+        let link = DummyLinkFixture::new(&backend, "arp");
         let interface_index = link.index();
         let interface_id = Id::new(interface_index as u64);
         let address = IpAddress::from(Ipv4Address::new(198, 51, 100, 77));
@@ -2498,7 +2431,7 @@ mod tests {
     fn add_then_remove_ipv6_static_neighbor_round_trips_through_the_kernel() {
         let _guard = kernel_test_guard();
         let backend = LinuxBackend::new().expect("failed to open a Netlink connection");
-        let link = DummyLinkFixture::new(&backend, "nl-test-ndp0");
+        let link = DummyLinkFixture::new(&backend, "ndp");
         let interface_index = link.index();
         let interface_id = Id::new(interface_index as u64);
         let address = IpAddress::from(net_lattice_ip::Ipv6Address::new([

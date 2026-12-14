@@ -189,9 +189,9 @@ net-lattice = "2.0"
 # net-lattice = { version = "2.0", features = ["async"] }
 ```
 
-`async` is the only feature. It adds a `futures::Stream` watcher surface and
-does not select an async runtime for the caller. The async event transport
-and Linux backend do not depend on Tokio. On Linux, building also needs the `libmnl`
+`async` adds a `futures::Stream` watcher backed by Async Lattice channels without
+selecting a runtime for the caller. The workspace does not depend on Tokio or
+`async-io`, including for backend tests. On Linux, building also needs the `libmnl`
 and `libnftnl` development packages; see [Linux setup](#linux).
 
 ## 🎓 Quick Start

@@ -24,4 +24,4 @@ net-lattice-platform = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-tokio = { workspace = true }
+async-lattice = { workspace = true, features = ["macos"] }

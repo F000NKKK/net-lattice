@@ -29,18 +29,15 @@ fn exercise_backend() {
 }
 
 #[test]
-fn production_backend_works_inside_tokio() {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(async {
-            exercise_backend();
-        });
+fn production_backend_works_inside_async_lattice() {
+    let mut runtime = async_lattice::native::Runtime::new().expect("create Async Lattice runtime");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    runtime
+        .block_on_until(deadline, async { exercise_backend() })
+        .expect("production backend must run inside Async Lattice");
 }
 
 #[test]
-fn production_backend_works_inside_async_io() {
-    async_io::block_on(async {
-        exercise_backend();
-    });
+fn production_backend_works_without_an_executor() {
+    exercise_backend();
 }
