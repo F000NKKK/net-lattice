@@ -13,5 +13,6 @@ description = "The domain model of operating system networking state (routes, in
 readme = "README.md"
 
 [dependencies]
+link-lattice-model.workspace = true
 net-lattice-core = { workspace = true }
 net-lattice-ip = { workspace = true }

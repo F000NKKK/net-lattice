@@ -28,7 +28,7 @@ pub mod firewall;
 pub mod ifaddr;
 /// Observed and desired network interface state.
 pub mod interface;
-/// Hardware (MAC) address types.
+/// Canonical Link Lattice hardware address types.
 pub mod mac;
 pub mod mutation;
 /// Observed and desired static ARP/NDP neighbor entries.

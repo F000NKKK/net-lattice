@@ -19,6 +19,8 @@ keywords = ["networking", "netlink", "cross-platform", "systems", "os"]
 # why each crate's version is independent rather than tied to a single
 # workspace-wide number.
 [workspace.dependencies]
+# Canonical link-layer model shared by Net and Tunnel Lattice.
+link-lattice-model = { git = "https://github.com/F000NKKK/link-lattice", rev = "d8a7498384a18d6255b40a49bb16bc2f489fb451", version = "0.1.0" }
 # Temporary exact revision until the shared channel API is published.
 async-lattice = { git = "https://github.com/F000NKKK/async-lattice", rev = "2f34e00f7d6f71b65dc39f36cfaba5f54efcbcf5", version = "0.1.0" }
 net-lattice-core = { path = "crates/net-lattice-core", version = "2.0.0" }
