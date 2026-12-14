@@ -82,7 +82,7 @@ fn selected_groups(filter: &EventFilter) -> impl Iterator<Item = u32> + '_ {
         (EventDomain::Address, libc::RTNLGRP_IPV6_IFADDR),
     ]
     .into_iter()
-    .filter_map(|(domain, group)| filter.selects_domain(domain).then_some(group))
+    .filter_map(move |(domain, group)| filter.selects_domain(domain).then_some(group))
 }
 
 fn subscribe(filter: &EventFilter) -> Result<Socket> {

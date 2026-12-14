@@ -1365,8 +1365,8 @@ const REGISTRATION_READY_TIMEOUT: Duration = Duration::from_secs(5);
 /// in this module.
 const ERROR_TIMEOUT: u32 = 1460;
 
-/// Blocks the registering thread until every expected `MibInitialNotification`
-/// confirmation has arrived from IP Helper's callback threads.
+/// Blocks the registering thread until every selected registration's
+/// `MibInitialNotification` confirmation arrives from IP Helper.
 ///
 /// Per Microsoft's documented `InitialNotification` parameter (quoted
 /// verbatim, `NotifyRouteChange2`/`NotifyUnicastIpAddressChange`, Microsoft
