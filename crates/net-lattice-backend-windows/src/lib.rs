@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::net::IpAddr;
+use std::ptr::NonNull;
 use std::sync::mpsc;
 use std::sync::{Condvar, Mutex};
 use std::thread;
@@ -365,33 +366,21 @@ impl RouteProvider for WindowsBackend {
         (|| {
             let mut routes = Vec::new();
 
-            let table_v4 = ip_forward_table(AF_INET)?;
-            unsafe {
-                let rows = std::slice::from_raw_parts(
-                    (*table_v4).Table.as_ptr(),
-                    (*table_v4).NumEntries as usize,
-                );
+            for family in [AF_INET, AF_INET6] {
+                let table = ip_forward_table(family)?;
+                let rows = unsafe {
+                    let ptr = table.as_ptr();
+                    std::slice::from_raw_parts(
+                        std::ptr::addr_of!((*ptr).Table).cast::<MIB_IPFORWARD_ROW2>(),
+                        (*ptr).NumEntries as usize,
+                    )
+                };
                 for row in rows {
                     if let Some(route) = row_to_route(row)? {
                         routes.push(route);
                     }
                 }
             }
-            free_table(table_v4);
-
-            let table_v6 = ip_forward_table(AF_INET6)?;
-            unsafe {
-                let rows = std::slice::from_raw_parts(
-                    (*table_v6).Table.as_ptr(),
-                    (*table_v6).NumEntries as usize,
-                );
-                for row in rows {
-                    if let Some(route) = row_to_route(row)? {
-                        routes.push(route);
-                    }
-                }
-            }
-            free_table(table_v6);
 
             Ok(routes)
         })()
@@ -425,9 +414,10 @@ impl RouteMutator for WindowsBackend {
 
             let table = ip_forward_table(address_family)?;
             unsafe {
+                let ptr = table.as_ptr();
                 let rows = std::slice::from_raw_parts(
-                    (*table).Table.as_ptr(),
-                    (*table).NumEntries as usize,
+                    std::ptr::addr_of!((*ptr).Table).cast::<MIB_IPFORWARD_ROW2>(),
+                    (*ptr).NumEntries as usize,
                 );
                 let mut found = false;
                 for row in rows {
@@ -436,15 +426,12 @@ impl RouteMutator for WindowsBackend {
                     {
                         let status = DeleteIpForwardEntry2(row);
                         if status.0 != 0 {
-                            free_table(table);
                             return Err(Error::Platform(PlatformErrorCode::Windows(status.0)));
                         }
                         found = true;
                         break;
                     }
                 }
-                free_table(table);
-
                 if !found {
                     return Err(Error::NotFound);
                 }
@@ -454,22 +441,38 @@ impl RouteMutator for WindowsBackend {
     }
 }
 
-fn ip_forward_table(address_family: ADDRESS_FAMILY) -> Result<*mut MIB_IPFORWARD_TABLE2> {
+fn ip_forward_table(address_family: ADDRESS_FAMILY) -> Result<MibTable<MIB_IPFORWARD_TABLE2>> {
     unsafe {
         let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
         let status = GetIpForwardTable2(address_family, &mut table);
         if status.0 != 0 {
             return Err(Error::Platform(PlatformErrorCode::Windows(status.0)));
         }
-        Ok(table)
+        MibTable::from_raw(table)
     }
 }
 
-fn free_table(table: *mut MIB_IPFORWARD_TABLE2) {
-    if !table.is_null() {
-        unsafe {
-            FreeMibTable(table.cast());
-        }
+/// Owns a table allocated by a successful IP Helper Get*Table call.
+/// Releases it on every exit path, including early returns and unwinding.
+struct MibTable<T>(NonNull<T>);
+
+impl<T> MibTable<T> {
+    /// # Safety
+    /// A non-null pointer must be a uniquely owned allocation returned by
+    /// a successful IP Helper call whose matching deallocator is FreeMibTable.
+    unsafe fn from_raw(ptr: *mut T) -> Result<Self> {
+        NonNull::new(ptr).map(Self).ok_or(Error::InvalidState)
+    }
+
+    fn as_ptr(&self) -> *mut T {
+        self.0.as_ptr()
+    }
+}
+
+impl<T> Drop for MibTable<T> {
+    fn drop(&mut self) {
+        // SAFETY: from_raw transfers ownership of an IP Helper allocation.
+        unsafe { FreeMibTable(self.0.as_ptr().cast()) };
     }
 }
 
@@ -556,14 +559,15 @@ impl InterfaceProvider for WindowsBackend {
                 if status.0 != 0 {
                     return Err(Error::Platform(PlatformErrorCode::Windows(status.0)));
                 }
+                let table = MibTable::from_raw(table)?;
+                let ptr = table.as_ptr();
                 let rows = std::slice::from_raw_parts(
-                    (*table).Table.as_ptr(),
-                    (*table).NumEntries as usize,
+                    std::ptr::addr_of!((*ptr).Table).cast::<MIB_IF_ROW2>(),
+                    (*ptr).NumEntries as usize,
                 );
                 for row in rows {
                     interfaces.push(row_to_interface(row));
                 }
-                FreeMibTable(table.cast());
             }
             Ok(interfaces)
         })()
@@ -869,14 +873,15 @@ impl AddressProvider for WindowsBackend {
                 return Err(Error::Platform(PlatformErrorCode::Windows(status.0)));
             }
 
+            let table = unsafe { MibTable::from_raw(table)? };
             let addresses: Vec<InterfaceAddress> = unsafe {
+                let ptr = table.as_ptr();
                 let rows = std::slice::from_raw_parts(
-                    (*table).Table.as_ptr(),
-                    (*table).NumEntries as usize,
+                    std::ptr::addr_of!((*ptr).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
+                    (*ptr).NumEntries as usize,
                 );
                 rows.iter().filter_map(row_to_interface_address).collect()
             };
-            unsafe { FreeMibTable(table.cast()) };
 
             Ok(addresses)
         })()
@@ -1063,12 +1068,15 @@ fn read_neighbor_table() -> Result<Vec<NeighborEntry>> {
         return Err(Error::Platform(PlatformErrorCode::Windows(status.0)));
     }
 
+    let table = unsafe { MibTable::from_raw(table)? };
     let neighbors = unsafe {
-        let rows =
-            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let ptr = table.as_ptr();
+        let rows = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*ptr).Table).cast::<MIB_IPNET_ROW2>(),
+            (*ptr).NumEntries as usize,
+        );
         rows.iter().filter_map(row_to_neighbor).collect()
     };
-    unsafe { FreeMibTable(table.cast()) };
     Ok(neighbors)
 }
 
@@ -1930,6 +1938,12 @@ mod tests {
     use super::*;
     use net_lattice_ip::{Ipv4Address, Ipv4Network, Ipv4PrefixLength};
     use windows::Win32::NetworkManagement::IpHelper::MibParameterNotification;
+
+    #[test]
+    fn mib_table_rejects_null_success_pointer() {
+        let result = unsafe { MibTable::<MIB_IPFORWARD_TABLE2>::from_raw(std::ptr::null_mut()) };
+        assert!(matches!(result, Err(Error::InvalidState)));
+    }
 
     #[test]
     fn synchronous_inspection_works_inside_a_runtime() {
