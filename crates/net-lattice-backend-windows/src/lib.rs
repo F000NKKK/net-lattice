@@ -25,6 +25,7 @@ use net_lattice_model::ifaddr::{InterfaceAddress, InterfaceAddressId, NewInterfa
 use net_lattice_model::interface::{
     AdminState, DesiredAdminState, Interface, InterfaceConfig, InterfaceKind, OperationalState,
 };
+#[cfg(test)]
 use net_lattice_model::mac::MacAddress;
 use net_lattice_model::neighbor::{NeighborEntry, NeighborId, NeighborState, StaticNeighbor};
 use net_lattice_model::route::{Route, RouteConfig, RouteId};
@@ -1068,7 +1069,7 @@ impl NeighborProvider for WindowsBackend {
 
 /// Builds the `MIB_IPNET_ROW2` input required by `CreateIpNetEntry2` for a
 /// static ARP/NDP entry, per ADR-0001. `PhysicalAddressLength` is always 6
-/// (the only length [`MacAddress`] represents) and `State` is always
+/// (the only length [`net_lattice_model::MacAddress`] represents) and `State` is always
 /// `NlnsPermanent`, since this stage only creates caller-configured static
 /// mappings.
 fn static_neighbor_create_row(
