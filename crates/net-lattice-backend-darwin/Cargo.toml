@@ -13,9 +13,10 @@ description = "BSD/macOS backend for Net Lattice: implements net-lattice-platfor
 readme = "README.md"
 
 [features]
-async = ["net-lattice-platform/async"]
+async = ["net-lattice-platform/async", "dep:async-lattice"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
+async-lattice = { workspace = true, features = ["macos"], optional = true }
 link-lattice-backend-darwin.workspace = true
 net-lattice-core = { workspace = true }
 net-lattice-ip = { workspace = true }

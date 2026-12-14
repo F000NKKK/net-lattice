@@ -98,7 +98,9 @@ struct DarwinWatch {
 impl Drop for DarwinWatch {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
+        if let Some(thread) = self.thread.take()
+            && thread.thread().id() != std::thread::current().id()
+        {
             // The reader polls with a bounded timeout, so joining cannot block
             // indefinitely and guarantees the PF_ROUTE fd is closed before
             // this subscription is gone.
@@ -111,6 +113,8 @@ impl Drop for DarwinWatch {
 /// traits.
 pub struct DarwinBackend {
     fd: i32,
+    #[cfg(feature = "async")]
+    runtime: Option<async_lattice::native::RuntimeHandle>,
 }
 
 impl DarwinBackend {
@@ -120,7 +124,20 @@ impl DarwinBackend {
         if fd < 0 {
             return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
         }
-        Ok(Self { fd })
+        Ok(Self {
+            fd,
+            #[cfg(feature = "async")]
+            runtime: None,
+        })
+    }
+
+    /// Connects using an application-owned Async Lattice runtime for
+    /// asynchronous PF_ROUTE subscriptions.
+    #[cfg(feature = "async")]
+    pub fn with_runtime(runtime: async_lattice::native::RuntimeHandle) -> Result<Self> {
+        let mut backend = Self::new()?;
+        backend.runtime = Some(runtime);
+        Ok(backend)
     }
 }
 
@@ -2261,16 +2278,18 @@ impl EventProvider for DarwinBackend {
 /// exactly correct here at zero extra code.
 impl AdditionProvider for DarwinBackend {}
 
-/// PF_ROUTE is a blocking descriptor on macOS. The native source therefore
-/// stays on its dedicated reader thread, but writes directly to the bounded
-/// async transport consumed by the async facade; there is no intermediate
-/// synchronous `EventReceiver` or executor-blocking `recv` call.
+/// With an injected runtime, PF_ROUTE uses the shared native kqueue reactor.
+/// Without one, the existing dedicated reader remains available. Both paths
+/// deliver events through the Async Lattice channel.
 #[cfg(feature = "async")]
 impl AsyncEventProvider for DarwinBackend {
     type Event = Event;
     type EventFilter = EventFilter;
 
     fn watch_async(&self, filter: Self::EventFilter) -> Result<AsyncEventReceiver<Self::Event>> {
+        if let Some(runtime) = &self.runtime {
+            return watch_native_async(filter, runtime);
+        }
         let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_UNSPEC) };
         if fd < 0 {
             return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
@@ -2335,6 +2354,185 @@ impl AsyncEventProvider for DarwinBackend {
             stop,
             thread: Some(thread),
         }))
+    }
+}
+
+#[cfg(feature = "async")]
+fn watch_native_async(
+    filter: EventFilter,
+    runtime: &async_lattice::native::RuntimeHandle,
+) -> Result<AsyncEventReceiver<Event>> {
+    use async_lattice::executor::TaskSpawner;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    // The subscription owns a dedicated socket; control-plane replies remain
+    // isolated on the backend's original descriptor.
+    let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_UNSPEC) };
+    if fd < 0 {
+        return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
+    }
+    // SAFETY: socket returned a new descriptor with unique ownership.
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+    {
+        return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
+    }
+    let source = runtime
+        .reactor()
+        .register(socket)
+        .map_err(|error| Error::Platform(io_error_code(&error)))?;
+    let (sender, receiver) = AsyncEventReceiver::bounded();
+    let task = runtime.spawn_guarded(async move {
+        // Keep one aligned buffer per subscription, not one allocation per
+        // message. The decoder rejects incomplete declared messages.
+        let words = RTM_MAXSIZE.div_ceil(mem::size_of::<libc::c_long>());
+        let mut buffer = vec![0 as libc::c_long; words];
+        let mut budget = 0;
+        loop {
+            if budget == 64 {
+                let mut yielded = false;
+                std::future::poll_fn(|cx| {
+                    if yielded {
+                        std::task::Poll::Ready(())
+                    } else {
+                        yielded = true;
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                budget = 0;
+            }
+            budget += 1;
+            let received = source
+                .read_with(|socket| {
+                    // SAFETY: the live fd and aligned buffer remain valid
+                    // for this nonblocking call.
+                    let n = unsafe {
+                        libc::recv(
+                            socket.as_raw_fd(),
+                            buffer.as_mut_ptr().cast(),
+                            RTM_MAXSIZE,
+                            0,
+                        )
+                    };
+                    if n < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(n as usize)
+                    }
+                })
+                .await;
+            let received = match received {
+                Ok(0) => {
+                    let _ = sender.send_error(Error::Disconnected);
+                    break;
+                }
+                Ok(n) => n,
+                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
+                    if !sender.send(Event::resync_all(), Event::resync_all) {
+                        break;
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    let _ = sender.send_error(Error::Platform(io_error_code(&error)));
+                    break;
+                }
+            };
+            if !deliver_native_route_events(&buffer, received, &filter, &sender) {
+                break;
+            }
+        }
+    });
+    Ok(receiver.with_subscription(task))
+}
+
+#[cfg(feature = "async")]
+fn deliver_native_route_events(
+    buffer: &[libc::c_long],
+    received: usize,
+    filter: &EventFilter,
+    sender: &net_lattice_platform::AsyncEventSender<Event>,
+) -> bool {
+    let header = mem::size_of::<RouteMessageHeader>();
+    if received > mem::size_of_val(buffer) {
+        return sender.send(Event::resync_all(), Event::resync_all);
+    }
+    let mut offset = 0;
+    while offset < received {
+        if received - offset < header {
+            return sender.send(Event::resync_all(), Event::resync_all);
+        }
+        // SAFETY: the common header fits inside the received buffer.
+        let message = unsafe { buffer.as_ptr().cast::<u8>().add(offset) };
+        let common = unsafe { std::ptr::read_unaligned(message.cast::<RouteMessageHeader>()) };
+        let len = usize::from(common.msg_len);
+        if len < header || len > received - offset {
+            return sender.send(Event::resync_all(), Event::resync_all);
+        }
+        if common.version == RTM_VERSION
+            && let Some(event) = unsafe { route_socket_message_to_event(message, len) }
+            && filter.matches(event)
+            && !sender.send(event, Event::resync_all)
+        {
+            return false;
+        }
+        let aligned = (len + 3) & !3;
+        if aligned > received - offset {
+            if len == received - offset {
+                return true;
+            }
+            return sender.send(Event::resync_all(), Event::resync_all);
+        }
+        offset += aligned;
+    }
+    true
+}
+
+#[cfg(all(test, feature = "async"))]
+mod native_watch_tests {
+    use super::*;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+
+    #[test]
+    fn truncated_route_notification_requests_resynchronization() {
+        let (sender, mut receiver) = AsyncEventReceiver::bounded();
+        assert!(deliver_native_route_events(
+            &[0],
+            1,
+            &EventFilter::ALL,
+            &sender
+        ));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut receiver).poll_recv(&mut context),
+            Poll::Ready(Some(Ok(Event::ResyncRequired { .. })))
+        ));
+    }
+
+    #[test]
+    fn native_watcher_is_owned_by_runtime() {
+        let mut runtime = async_lattice::native::Runtime::new().unwrap();
+        let receiver = watch_native_async(EventFilter::ALL, &runtime.handle()).unwrap();
+        assert_eq!(runtime.task_count(), 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
+        assert_eq!(
+            runtime
+                .block_on_until(deadline, std::future::pending::<()>())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        drop(receiver);
+        runtime.shutdown();
+        assert_eq!(runtime.task_count(), 0);
     }
 }
 

@@ -1487,6 +1487,15 @@ impl Lattice<net_lattice_backend_windows::WindowsBackend> {
 
 #[cfg(target_os = "macos")]
 impl Lattice<net_lattice_backend_darwin::DarwinBackend> {
+    /// Connects with the caller's Async Lattice runtime for native async
+    /// subscriptions. The caller must keep driving the runtime.
+    #[cfg(feature = "async")]
+    pub fn connect_with_runtime(runtime: async_lattice::native::RuntimeHandle) -> Result<Self> {
+        Ok(Self {
+            backend: net_lattice_backend_darwin::DarwinBackend::with_runtime(runtime)?,
+        })
+    }
+
     /// Connects using the default backend for the current platform.
     pub fn connect() -> Result<Self> {
         #[cfg(test)]

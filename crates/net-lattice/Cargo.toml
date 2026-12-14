@@ -44,4 +44,5 @@ net-lattice-backend-linux = { workspace = true }
 net-lattice-backend-windows = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+async-lattice = { workspace = true, features = ["macos"], optional = true }
 net-lattice-backend-darwin = { workspace = true }

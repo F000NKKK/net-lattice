@@ -1185,3 +1185,9 @@ uses the native reported address length. Neighbor resolution state, interface
 identity and network configuration remain Net concerns. Linux async monitoring
 can use an injected Async Lattice RuntimeHandle with no per-watch worker thread;
 legacy thread-backed subscriptions remain until all native consumers migrate.
+
+Darwin now also accepts an application-owned Async Lattice runtime for
+nonblocking PF_ROUTE subscriptions, with cancellation through TaskGuard.
+The synchronous control plane remains separate. Native runtime injection
+is optional during the transition; existing blocking watcher paths are
+not yet removed.
