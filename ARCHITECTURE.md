@@ -111,8 +111,10 @@ dependencies. A reviewed per-crate allowlist limits dependency names,
 target predicates and optionality; internal edges must point to the
 corresponding workspace member. Model and platform remain siblings,
 core/IP remain dependency-free, and native backend edges stay on their
-own targets. Platform selectors have explicit forwarding contracts;
-optional dependencies must not be activated by platform selection alone.
+own targets. Public feature declarations and Net/Async dependency feature requests
+have explicit contracts: default is empty, async is opt-in, platform selectors
+weakly forward to optional dependencies, and native feature requests match
+the target. New feature names or changed forwarding require policy review.
 
 Run from the workspace root with Python 3 and Cargo:
 
