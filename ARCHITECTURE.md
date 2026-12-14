@@ -102,6 +102,33 @@ windows { ... }` situation, because neither has enough information about
 the other's domain to do so. See the `net-lattice-platform` section below for
 how this is expressed concretely.
 
+### Executable dependency boundaries
+
+The repository's [architecture checker](scripts/check_architecture.py)
+uses Cargo metadata without resolving external dependencies to check
+declared normal/build edges, including optional and target-specific
+dependencies. A reviewed per-crate allowlist limits dependency names,
+target predicates and optionality; internal edges must point to the
+corresponding workspace member. Model and platform remain siblings,
+core/IP remain dependency-free, and native backend edges stay on their
+own targets. Platform selectors have explicit forwarding contracts;
+optional dependencies must not be activated by platform selection alone.
+
+Run from the workspace root with Python 3 and Cargo:
+
+```sh
+python3 scripts/check_architecture.py --self-test
+python3 scripts/check_architecture.py
+```
+
+CI runs these checks alongside the existing resolved runtime graph checks.
+Fixture tests exercise permitted and rejected declarations. This check is
+not a transitive dependency audit, a Rust source/unsafe audit, or a full
+feature-resolution test; dev dependencies are intentionally outside this
+production boundary policy. A new crate or production dependency requires
+review of both its architecture and the allowlist. Removing an allowed
+dependency does not by itself violate the boundary.
+
 ### `net-lattice-core`
 
 Foundational types with no networking semantics of their own: `Error`,
