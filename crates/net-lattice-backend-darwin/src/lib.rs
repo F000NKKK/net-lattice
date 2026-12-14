@@ -12,6 +12,7 @@
 
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -112,7 +113,7 @@ impl Drop for DarwinWatch {
 /// The BSD/macOS route socket-backed implementation of Net Lattice's provider
 /// traits.
 pub struct DarwinBackend {
-    fd: i32,
+    fd: OwnedFd,
     #[cfg(feature = "async")]
     runtime: Option<async_lattice::native::RuntimeHandle>,
 }
@@ -125,7 +126,7 @@ impl DarwinBackend {
             return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
         }
         Ok(Self {
-            fd,
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
             #[cfg(feature = "async")]
             runtime: None,
         })
@@ -141,9 +142,36 @@ impl DarwinBackend {
     }
 }
 
-impl Drop for DarwinBackend {
+/// Owns the linked list allocated by getifaddrs. Entries are borrowed
+/// directly from native storage without an intermediate collection.
+struct InterfaceAddresses(*mut libc::ifaddrs);
+
+impl InterfaceAddresses {
+    fn read() -> Result<Self> {
+        let mut head = std::ptr::null_mut();
+        if unsafe { libc::getifaddrs(&mut head) } != 0 {
+            return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
+        }
+        Ok(Self(head))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &libc::ifaddrs> + '_ {
+        let mut cursor = self.0;
+        std::iter::from_fn(move || {
+            // SAFETY: the list remains alive for the iterator's lifetime;
+            // getifaddrs supplies valid links.
+            let entry = unsafe { cursor.as_ref() }?;
+            cursor = entry.ifa_next;
+            Some(entry)
+        })
+    }
+}
+
+impl Drop for InterfaceAddresses {
     fn drop(&mut self) {
-        unsafe { libc::close(self.fd) };
+        if !self.0.is_null() {
+            unsafe { libc::freeifaddrs(self.0) };
+        }
     }
 }
 
@@ -759,12 +787,12 @@ impl RouteMutator for DarwinBackend {
 
     fn add_route(&self, route: Self::RouteConfig) -> Result<()> {
         let message = build_add_message(&route)?;
-        send_route_request(self.fd, &message, RTM_SEQ_ADD)
+        send_route_request(self.fd.as_raw_fd(), &message, RTM_SEQ_ADD)
     }
 
     fn remove_route(&self, route: Self::RouteConfig) -> Result<()> {
         let message = build_delete_message(&route)?;
-        send_route_request(self.fd, &message, RTM_SEQ_DELETE)
+        send_route_request(self.fd.as_raw_fd(), &message, RTM_SEQ_DELETE)
     }
 
     /// `false`: this backend's `build_add_message`/`build_delete_message`
@@ -1042,29 +1070,17 @@ impl InterfaceProvider for DarwinBackend {
             return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
         }
 
-        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-        let interfaces = unsafe {
-            if libc::getifaddrs(&mut head) != 0 {
-                let err = Error::Platform(io_error_code(&io::Error::last_os_error()));
-                libc::close(mtu_sock);
-                return Err(err);
-            }
-
-            let mut interfaces = Vec::new();
-            let mut cursor = head;
-            while !cursor.is_null() {
-                if let Some(mut interface) = link_entry_to_interface(&*cursor) {
-                    if let Some(mtu) = interface_mtu(mtu_sock, &interface.name) {
-                        interface = interface.with_mtu(mtu);
-                    }
-                    interfaces.push(interface);
+        let mtu_sock = unsafe { OwnedFd::from_raw_fd(mtu_sock) };
+        let entries = InterfaceAddresses::read()?;
+        let mut interfaces = Vec::new();
+        for entry in entries.iter() {
+            if let Some(mut interface) = unsafe { link_entry_to_interface(entry) } {
+                if let Some(mtu) = interface_mtu(mtu_sock.as_raw_fd(), &interface.name) {
+                    interface = interface.with_mtu(mtu);
                 }
-                cursor = (*cursor).ifa_next;
+                interfaces.push(interface);
             }
-            libc::freeifaddrs(head);
-            interfaces
-        };
-        unsafe { libc::close(mtu_sock) };
+        }
         Ok(interfaces)
     }
 }
@@ -1237,22 +1253,11 @@ impl AddressProvider for DarwinBackend {
     type InterfaceAddress = InterfaceAddress;
 
     fn addresses(&self) -> Result<Vec<Self::InterfaceAddress>> {
-        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-        let addresses = unsafe {
-            if libc::getifaddrs(&mut head) != 0 {
-                return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
-            }
-
-            let mut addresses = Vec::new();
-            let mut cursor = head;
-            while !cursor.is_null() {
-                addresses.extend(ifaddr_entry_to_interface_address(&*cursor));
-                cursor = (*cursor).ifa_next;
-            }
-            libc::freeifaddrs(head);
-            addresses
-        };
-        Ok(addresses)
+        let entries = InterfaceAddresses::read()?;
+        Ok(entries
+            .iter()
+            .filter_map(|entry| unsafe { ifaddr_entry_to_interface_address(entry) })
+            .collect())
     }
 }
 
@@ -1699,37 +1704,24 @@ fn static_neighbor_add_request(
 /// entry instead of synthesizing an invalid zero link type. Failures from
 /// `getifaddrs` retain their native Darwin error code.
 fn interface_sdl_type(interface_index: u32) -> Result<libc::c_uchar> {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
-    }
-
-    let result = unsafe {
-        let mut cursor = head;
-        let mut found = None;
-
-        while !cursor.is_null() {
-            let entry = &*cursor;
-            let sa = entry.ifa_addr;
-
-            if !sa.is_null() && (*sa).sa_family as i32 == libc::AF_LINK {
-                let sdl = &*(sa as *const libc::sockaddr_dl);
-
-                if sdl.sdl_index as u32 == interface_index {
-                    found = Some(sdl.sdl_type);
-                    break;
-                }
-            }
-
-            cursor = entry.ifa_next;
+    let entries = InterfaceAddresses::read()?;
+    for entry in entries.iter() {
+        let sa = entry.ifa_addr;
+        if sa.is_null() {
+            continue;
         }
-
-        libc::freeifaddrs(head);
-        found
-    };
-
-    result.ok_or(Error::NotFound)
+        // Only the fixed prefix is needed; sockaddr_dl is variable-length.
+        let len = unsafe { (*sa).sa_len } as usize;
+        if len < 5 || unsafe { (*sa).sa_family } as i32 != libc::AF_LINK {
+            continue;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(sa.cast::<u8>(), len) };
+        let index = u16::from_ne_bytes([bytes[2], bytes[3]]);
+        if u32::from(index) == interface_index {
+            return Ok(bytes[4]);
+        }
+    }
+    Err(Error::NotFound)
 }
 
 /// Builds a self-contained `RTM_GET` static-ARP/NDP lookup request: the
@@ -1900,7 +1892,7 @@ impl NeighborMutator for DarwinBackend {
             mac,
             RTM_SEQ_NEIGHBOR_ADD,
         );
-        send_route_request(self.fd, &message, RTM_SEQ_NEIGHBOR_ADD)?;
+        send_route_request(self.fd.as_raw_fd(), &message, RTM_SEQ_NEIGHBOR_ADD)?;
 
         self.neighbors()?
             .into_iter()
@@ -1953,7 +1945,7 @@ impl NeighborMutator for DarwinBackend {
 
         let get_message =
             static_neighbor_get_request(destination, interface_index, RTM_SEQ_NEIGHBOR_GET);
-        let reply = send_route_message(self.fd, &get_message, RTM_SEQ_NEIGHBOR_GET)?;
+        let reply = send_route_message(self.fd.as_raw_fd(), &get_message, RTM_SEQ_NEIGHBOR_GET)?;
         let reply_hdr = unsafe { &*(reply.as_ptr() as *const libc::rt_msghdr) };
         let gateway = unsafe { extract_gateway_bytes(reply_hdr) }.ok_or(Error::NotFound)?;
 
@@ -1963,7 +1955,7 @@ impl NeighborMutator for DarwinBackend {
             &gateway,
             RTM_SEQ_NEIGHBOR_DELETE,
         );
-        send_route_request(self.fd, &delete_message, RTM_SEQ_NEIGHBOR_DELETE)
+        send_route_request(self.fd.as_raw_fd(), &delete_message, RTM_SEQ_NEIGHBOR_DELETE)
     }
 }
 
@@ -2547,6 +2539,16 @@ impl DnsMutator for DarwinBackend {
 mod tests {
     use super::*;
     use net_lattice_ip::{Ipv4Address, Ipv4Network, Ipv4PrefixLength};
+
+    #[test]
+    fn native_interface_list_borrows_records_without_copying() {
+        let entries = InterfaceAddresses::read().expect("getifaddrs");
+        assert_eq!(
+            entries.iter().next().map(std::ptr::from_ref),
+            std::ptr::NonNull::new(entries.0).map(|ptr| ptr.as_ptr().cast_const()),
+        );
+        assert_eq!(entries.iter().count(), entries.iter().count());
+    }
 
     /// Serializes ignored native tests in this module. Each one mutates or
     /// observes real macOS `PF_ROUTE`/SCDynamicStore state (routes,
