@@ -1175,3 +1175,13 @@ wider Lattice ecosystem.
 The blocking watcher adapter uses the shared `async-lattice` FIFO for
 backpressure. Its receiver disconnects before worker join, releasing a
 producer blocked on a full queue. The native resync channel is unchanged.
+
+## Shared Link and Async ownership
+
+Net uses the canonical `link-lattice-model::MacAddress` and delegates native
+physical-address decoding to Link. Linux parses exact address slices without
+additional allocation; Darwin parses bounded AF_LINK socket addresses; Windows
+uses the native reported address length. Neighbor resolution state, interface
+identity and network configuration remain Net concerns. Linux async monitoring
+can use an injected Async Lattice RuntimeHandle with no per-watch worker thread;
+legacy thread-backed subscriptions remain until all native consumers migrate.

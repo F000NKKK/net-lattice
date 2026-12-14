@@ -26,6 +26,7 @@ use net_lattice_model::ifaddr::{InterfaceAddress, InterfaceAddressId, NewInterfa
 use net_lattice_model::interface::{
     AdminState, DesiredAdminState, Interface, InterfaceConfig, InterfaceKind, OperationalState,
 };
+#[cfg(test)]
 use net_lattice_model::mac::MacAddress;
 use net_lattice_model::neighbor::{NeighborEntry, NeighborId, NeighborState, StaticNeighbor};
 use net_lattice_model::route::{Route, RouteConfig, RouteId};
@@ -864,21 +865,9 @@ unsafe fn link_entry_to_interface(entry: &libc::ifaddrs) -> Option<Interface> {
             .into_owned()
     };
 
-    let mac = if sdl.sdl_alen == 6 {
-        let start = sdl.sdl_nlen as usize;
-        let data = &sdl.sdl_data;
-        if start + 6 <= data.len() {
-            let mut octets = [0u8; 6];
-            for (i, octet) in octets.iter_mut().enumerate() {
-                *octet = data[start + i] as u8;
-            }
-            Some(MacAddress::new(octets))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    // getifaddrs supplies a native sockaddr whose first byte is its length.
+    let bytes = unsafe { std::slice::from_raw_parts(sa.cast::<u8>(), usize::from(sdl.sdl_len)) };
+    let mac = link_lattice_backend_darwin::mac_from_sockaddr_dl(bytes);
 
     let admin_state = if entry.ifa_flags & (libc::IFF_UP as u32) != 0 {
         AdminState::Up
@@ -1428,29 +1417,6 @@ fn synthesize_neighbor_id(interface_index: u32, address: &IpAddress) -> Neighbor
     NeighborId::new(hasher.finish())
 }
 
-/// Reads the link-layer address out of an `AF_LINK` `sockaddr_dl`, the same
-/// shape `link_entry_to_interface` reads a MAC out of, but for the gateway
-/// slot of an ARP/NDP entry (`RTA_GATEWAY`) rather than an interface address.
-unsafe fn sockaddr_dl_to_mac(sa: *const libc::sockaddr) -> Option<MacAddress> {
-    if sa.is_null() || unsafe { (*sa).sa_family } as i32 != libc::AF_LINK {
-        return None;
-    }
-    let sdl = unsafe { &*(sa as *const libc::sockaddr_dl) };
-    if sdl.sdl_alen != 6 {
-        return None;
-    }
-    let start = sdl.sdl_nlen as usize;
-    let data = &sdl.sdl_data;
-    if start + 6 > data.len() {
-        return None;
-    }
-    let mut octets = [0u8; 6];
-    for (i, octet) in octets.iter_mut().enumerate() {
-        *octet = data[start + i] as u8;
-    }
-    Some(MacAddress::new(octets))
-}
-
 /// Derives a [`NeighborState`] from an ARP/NDP `rt_msghdr`'s flags. BSD/macOS
 /// route sockets don't expose the full Neighbor Unreachability Detection
 /// state machine (`Stale`/`Delay`/`Probe`) the way Linux's Netlink does —
@@ -1491,7 +1457,9 @@ unsafe fn message_to_neighbor(hdr: &libc::rt_msghdr) -> Option<NeighborEntry> {
                     .map(std_ip_to_ip_address);
             }
             RTA_GATEWAY => {
-                mac = unsafe { sockaddr_dl_to_mac(ptr as *const libc::sockaddr) };
+                // The routing message already bounds the declared sockaddr.
+                let bytes = unsafe { std::slice::from_raw_parts(ptr, sa_len) };
+                mac = link_lattice_backend_darwin::mac_from_sockaddr_dl(bytes);
             }
             _ => {}
         }

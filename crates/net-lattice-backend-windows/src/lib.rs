@@ -499,13 +499,10 @@ fn row_to_interface(row: &MIB_IF_ROW2) -> Interface {
         .trim_end_matches('\0')
         .to_string();
 
-    let mac = if row.PhysicalAddressLength == 6 {
-        let mut octets = [0u8; 6];
-        octets.copy_from_slice(&row.PhysicalAddress[..6]);
-        Some(MacAddress::new(octets))
-    } else {
-        None
-    };
+    let mac = link_lattice_backend_windows::mac_from_physical_address(
+        &row.PhysicalAddress,
+        row.PhysicalAddressLength,
+    );
 
     let admin_state = if row.AdminStatus == NET_IF_ADMIN_STATUS_UP {
         AdminState::Up
@@ -1020,12 +1017,13 @@ fn row_to_neighbor(row: &MIB_IPNET_ROW2) -> Option<NeighborEntry> {
 
     let unresolved = row.State == NlnsIncomplete
         || (row.State == NlnsUnreachable && row.PhysicalAddress[..6] == [0; 6]);
-    let mac = if row.PhysicalAddressLength == 6 && !unresolved {
-        let mut octets = [0u8; 6];
-        octets.copy_from_slice(&row.PhysicalAddress[..6]);
-        Some(MacAddress::new(octets))
-    } else {
+    let mac = if unresolved {
         None
+    } else {
+        link_lattice_backend_windows::mac_from_physical_address(
+            &row.PhysicalAddress,
+            row.PhysicalAddressLength,
+        )
     };
 
     let mut entry = NeighborEntry::new(

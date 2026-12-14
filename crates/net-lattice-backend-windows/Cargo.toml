@@ -16,6 +16,7 @@ readme = "README.md"
 async = ["net-lattice-platform/async"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
+link-lattice-backend-windows.workspace = true
 net-lattice-core = { workspace = true }
 net-lattice-ip = { workspace = true }
 net-lattice-model = { workspace = true }

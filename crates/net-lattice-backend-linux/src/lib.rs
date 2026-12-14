@@ -456,10 +456,8 @@ fn message_to_interface(message: &LinkMessage) -> Interface {
     for attribute in &message.attributes {
         match attribute {
             LinkAttribute::IfName(value) => name = value.clone(),
-            LinkAttribute::Address(bytes) if bytes.len() == 6 => {
-                let mut octets = [0u8; 6];
-                octets.copy_from_slice(bytes);
-                mac = Some(MacAddress::new(octets));
+            LinkAttribute::Address(bytes) => {
+                mac = MacAddress::from_slice(bytes);
             }
             LinkAttribute::Mtu(value) => mtu = Some(*value),
             LinkAttribute::OperState(state) => {
@@ -610,10 +608,8 @@ fn message_to_neighbor(message: &NeighbourMessage) -> Option<NeighborEntry> {
             NeighbourAttribute::Destination(NeighbourAddress::Inet6(addr)) => {
                 address = Some(std_ip_to_ip_address(IpAddr::V6(*addr)));
             }
-            NeighbourAttribute::LinkLayerAddress(bytes) if bytes.len() == 6 => {
-                let mut octets = [0u8; 6];
-                octets.copy_from_slice(bytes);
-                mac = Some(MacAddress::new(octets));
+            NeighbourAttribute::LinkLayerAddress(bytes) => {
+                mac = MacAddress::from_slice(bytes);
             }
             _ => {}
         }
