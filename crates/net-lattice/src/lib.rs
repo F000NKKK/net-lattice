@@ -1279,6 +1279,8 @@ impl<B: LatticeBackend> Lattice<B> {
     /// its corresponding monitoring capability; an empty filter is valid and
     /// requests no delivery.
     ///
+    /// An empty filter does not open a native watcher and stays pending.
+    ///
     /// ```no_run
     /// use futures::StreamExt;
     /// use net_lattice::{Lattice, Result};
@@ -1298,6 +1300,12 @@ impl<B: LatticeBackend> Lattice<B> {
     where
         B: AsyncEventProvider<Event = Event, EventFilter = EventFilter>,
     {
+        if filter.is_empty() {
+            let (sender, receiver) = net_lattice_platform::AsyncEventReceiver::bounded();
+            return Ok(net_lattice_async::from_async_receiver(
+                receiver.with_subscription(sender),
+            ));
+        }
         self.ensure_monitoring_for(&filter)?;
         Ok(net_lattice_async::from_async_receiver(
             self.backend.watch_async(filter)?,
@@ -1313,8 +1321,13 @@ impl<B: LatticeBackend> Lattice<B> {
     /// [`Capability::ADDRESS_MONITORING`]. A request that includes an
     /// unsupported domain returns [`Error::Unsupported`] before native
     /// registration. An empty filter requests no domain and is valid without
-    /// a monitoring capability.
+    /// a monitoring capability. No native watcher is opened for an empty
+    /// filter; the receiver stays open without producing events.
     pub fn watch_filtered(&self, filter: EventFilter) -> Result<EventReceiver<Event>> {
+        if filter.is_empty() {
+            let (sender, receiver) = EventReceiver::bounded_with_capacity(1);
+            return Ok(receiver.with_subscription(sender));
+        }
         self.ensure_monitoring_for(&filter)?;
         self.backend.watch_filtered(filter)
     }
@@ -4771,6 +4784,41 @@ mod tests {
             },
         };
         assert!(lattice.watch_async(EventFilter::ALL).is_err());
+    }
+
+    #[test]
+    fn empty_sync_filter_stays_open_without_calling_the_backend() {
+        let lattice = lattice(Capability::empty());
+        let receiver = lattice.watch_filtered(EventFilter::none()).unwrap();
+        assert!(
+            lattice
+                .backend
+                .captured_watch_filter
+                .lock()
+                .unwrap()
+                .is_none(),
+            "empty filters must not open a native watcher"
+        );
+        assert!(receiver.try_recv().unwrap().is_none());
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(1))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "async")]
+    #[test]
+    fn empty_async_filter_stays_pending_without_calling_the_backend() {
+        use futures::{FutureExt, StreamExt};
+
+        let mut lattice = lattice(Capability::ROUTE_MONITORING);
+        lattice.backend.fail_events = true;
+        assert!(lattice.watch_async(EventFilter::none().routes()).is_err());
+        let mut stream = lattice.watch_async(EventFilter::none()).unwrap();
+        assert!(stream.next().now_or_never().is_none());
+        assert!(stream.next().now_or_never().is_none());
     }
 
     #[cfg(feature = "async")]
