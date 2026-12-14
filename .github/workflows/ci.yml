@@ -63,6 +63,12 @@ jobs:
       - name: cargo fmt --check
         run: cargo fmt --check
 
+      - name: Check declared crate architecture (all targets)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python3 scripts/check_architecture.py --self-test
+          python3 scripts/check_architecture.py
+
       - name: Check production dependencies are runtime-independent
         if: matrix.os == 'ubuntu-latest'
         shell: bash
