@@ -179,6 +179,8 @@ destructive end-to-end event proof requires an isolated test interface.
 ## Useful commands
 
 ```text
+python3 scripts/check_architecture.py --self-test
+python3 scripts/check_architecture.py
 cargo fmt --all -- --check
 cargo test --workspace --all-features --exclude net-lattice-backend-linux
 cargo clippy --workspace --all-targets --all-features -- -D warnings
