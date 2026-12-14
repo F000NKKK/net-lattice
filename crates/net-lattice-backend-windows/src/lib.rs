@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::net::IpAddr;
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -1223,74 +1223,124 @@ impl NeighborMutator for WindowsBackend {
     }
 }
 
-struct WindowsWatchState {
-    sender: EventSender<Event>,
-    filter: EventFilter,
+// The synchronous and asynchronous paths share the native registration,
+// notification conversion and cancellation code; only delivery differs.
+trait WatchSink: Send + Sync + 'static {
+    fn deliver(&self, event: Event);
+}
+
+impl WatchSink for EventSender<Event> {
+    fn deliver(&self, event: Event) {
+        let _ = self.send(event, Event::resync_all());
+    }
 }
 
 #[cfg(feature = "async")]
-struct WindowsAsyncWatchState {
-    sender: AsyncEventSender<Event>,
-    filter: EventFilter,
+impl WatchSink for AsyncEventSender<Event> {
+    fn deliver(&self, event: Event) {
+        let _ = self.send(event, Event::resync_all);
+    }
 }
 
-/// Owns all native notification handles and their callback context. IP Helper
-/// guarantees `CancelMibChangeNotify2` waits for active callbacks, so freeing
-/// `state` after cancellation cannot race a callback dereference.
-struct WindowsWatch {
-    state: *mut WindowsWatchState,
+struct WindowsWatchState<S> {
+    sender: S,
+    filter: EventFilter,
+    readiness: RegistrationReadiness,
+}
+
+impl<S: WatchSink> WindowsWatchState<S> {
+    fn deliver(&self, event: Event) {
+        if self.filter.matches(event) {
+            self.sender.deliver(event);
+        }
+    }
+}
+
+/// Owns the registration handles and callback context, including partially
+/// initialized registrations. CancelMibChangeNotify2 waits for callbacks
+/// before their context can be freed.
+struct WindowsWatch<S: WatchSink> {
+    state: *mut WindowsWatchState<S>,
     route: HANDLE,
     interface: HANDLE,
     address: HANDLE,
 }
 
-unsafe impl Send for WindowsWatch {}
+// SAFETY: the sink is thread-safe, and the registration handles and their
+// uniquely owned context may be cancelled from another thread.
+unsafe impl<S: WatchSink> Send for WindowsWatch<S> {}
 
-impl WindowsWatch {
-    unsafe fn cancel(handle: HANDLE) {
-        if !handle.is_invalid() {
-            let _ = unsafe { CancelMibChangeNotify2(handle) };
+impl<S: WatchSink> WindowsWatch<S> {
+    unsafe fn cancel(handle: HANDLE) -> bool {
+        handle.is_invalid() || unsafe { CancelMibChangeNotify2(handle) }.0 == 0
+    }
+
+    fn release(&mut self) {
+        // Attempt every cancellation, even if a previous one failed. A
+        // failed cancellation may leave a live callback: leak its context
+        // rather than free memory that IP Helper could still dereference.
+        let route = unsafe { Self::cancel(self.route) };
+        let interface = unsafe { Self::cancel(self.interface) };
+        let address = unsafe { Self::cancel(self.address) };
+        if route && interface && address {
+            // SAFETY: all registrations are cancelled, and the pointer
+            // came from Box::into_raw exactly once.
+            drop(unsafe { Box::from_raw(self.state) });
         }
+        self.state = std::ptr::null_mut();
     }
 }
 
-impl Drop for WindowsWatch {
+thread_local! {
+    static IN_WATCH_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn in_watch_callback(operation: impl FnOnce()) {
+    // Restore the flag even if an external waker unwinds.
+    struct Reset<'a>(&'a std::cell::Cell<bool>, bool);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    IN_WATCH_CALLBACK.with(|flag| {
+        let _reset = Reset(flag, flag.replace(true));
+        operation();
+    });
+}
+
+impl<S: WatchSink> Drop for WindowsWatch<S> {
     fn drop(&mut self) {
-        unsafe {
-            Self::cancel(self.route);
-            Self::cancel(self.interface);
-            Self::cancel(self.address);
-            drop(Box::from_raw(self.state));
+        if self.state.is_null() {
+            return;
+        }
+        if IN_WATCH_CALLBACK.with(std::cell::Cell::get) {
+            // IP Helper prohibits cancellation on its own callback thread.
+            // A custom waker may drop a subscription inline. Transfer
+            // ownership to a teardown thread only in that reentrant case.
+            // If spawning fails, the captured watch must not recursively
+            // try to cancel from this callback: the context is leaked.
+            let deferred = Self {
+                state: self.state,
+                route: self.route,
+                interface: self.interface,
+                address: self.address,
+            };
+            self.state = std::ptr::null_mut();
+            let deferred = std::mem::ManuallyDrop::new(deferred);
+            let _ = thread::Builder::new()
+                .name("net-lattice-notify-teardown".into())
+                .spawn(move || {
+                    let mut watch = std::mem::ManuallyDrop::into_inner(deferred);
+                    watch.release();
+                });
+        } else {
+            self.release();
         }
     }
 }
 
-/// Async counterpart to [`WindowsWatch`]. It owns the registration handles
-/// and callback state for as long as the async receiver remains alive.
-#[cfg(feature = "async")]
-struct WindowsAsyncWatch {
-    state: *mut WindowsAsyncWatchState,
-    route: HANDLE,
-    interface: HANDLE,
-    address: HANDLE,
-}
-
-#[cfg(feature = "async")]
-unsafe impl Send for WindowsAsyncWatch {}
-
-#[cfg(feature = "async")]
-impl Drop for WindowsAsyncWatch {
-    fn drop(&mut self) {
-        unsafe {
-            WindowsWatch::cancel(self.route);
-            WindowsWatch::cancel(self.interface);
-            WindowsWatch::cancel(self.address);
-            drop(Box::from_raw(self.state));
-        }
-    }
-}
-
-/// How long `watch_filtered`/`watch_async` block waiting for all three
+/// How long `watch_filtered`/`watch_async` block waiting for the selected
 /// `MibInitialNotification` registration confirmations before treating the
 /// registration as failed. IP Helper's own documented mechanism (see
 /// [`RegistrationReadiness`]) fires this confirmation as soon as a
@@ -1386,70 +1436,11 @@ impl RegistrationReadiness {
             .remaining
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (remaining, wait_result) = self
+        let (remaining, _) = self
             .ready
             .wait_timeout_while(remaining, timeout, |remaining| *remaining > 0)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        drop(remaining);
-        !wait_result.timed_out()
-    }
-}
-
-/// Registration-readiness signals keyed by the raw `WindowsWatchState`/
-/// `WindowsAsyncWatchState` pointer passed to IP Helper as the notification
-/// callback context (all three registrations in one `watch_filtered`/
-/// `watch_async` call share the same context pointer). A module-level map
-/// keyed by that pointer's address lets the `route_change_callback`/
-/// `interface_change_callback`/`address_change_callback` family (and their
-/// async counterparts) signal readiness without adding a field to
-/// `WindowsWatchState`/`WindowsAsyncWatchState` themselves — those structs
-/// are also constructed directly by this module's deterministic fixture
-/// tests, which never exercise `MibInitialNotification` and should not need
-/// to know about registration bookkeeping that only applies to a real IP
-/// Helper registration.
-static REGISTRATION_READY: LazyLock<Mutex<HashMap<usize, Arc<RegistrationReadiness>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Registers a new readiness tracker for `expected_confirmations` upcoming
-/// `MibInitialNotification` callbacks against `context`, returning the
-/// `Arc` the registering thread should call [`RegistrationReadiness::wait`]
-/// on.
-fn register_readiness(
-    context: *const c_void,
-    expected_confirmations: usize,
-) -> Arc<RegistrationReadiness> {
-    let readiness = Arc::new(RegistrationReadiness::new(expected_confirmations));
-    REGISTRATION_READY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(context as usize, Arc::clone(&readiness));
-    readiness
-}
-
-/// Removes `context`'s readiness tracker once registration either succeeds
-/// or is abandoned, so the map does not grow unboundedly across repeated
-/// `watch_filtered`/`watch_async` calls.
-fn unregister_readiness(context: *const c_void) {
-    REGISTRATION_READY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&(context as usize));
-}
-
-/// Called from every callback (sync and async) when
-/// `NotificationType == MibInitialNotification`. Looks up `context`'s
-/// tracker, if any is currently registered, and signals it. A miss is not
-/// an error: it means either registration already finished (the tracker
-/// was removed) or, for the deterministic fixture tests in this module that
-/// invoke callbacks directly without going through `watch_filtered`/
-/// `watch_async`, no tracker was ever registered for that context.
-fn signal_registration_ready(context: *const c_void) {
-    if let Some(readiness) = REGISTRATION_READY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&(context as usize))
-    {
-        readiness.signal();
+        *remaining == 0
     }
 }
 
@@ -1466,7 +1457,7 @@ fn change_kind(notification: MIB_NOTIFICATION_TYPE) -> ChangeKind {
     }
 }
 
-unsafe extern "system" fn route_change_callback(
+unsafe extern "system" fn route_change_callback<S: WatchSink>(
     context: *const c_void,
     row: *const MIB_IPFORWARD_ROW2,
     notification: MIB_NOTIFICATION_TYPE,
@@ -1474,57 +1465,50 @@ unsafe extern "system" fn route_change_callback(
     if context.is_null() {
         return;
     }
+    let state = unsafe { &*context.cast::<WindowsWatchState<S>>() };
     if notification == MibInitialNotification {
-        // Row is documented as NULL for this notification kind; there is
-        // nothing to process, only a "registration is now live"
-        // confirmation. See `RegistrationReadiness` for the full
-        // documented rationale.
-        signal_registration_ready(context);
+        state.readiness.signal();
         return;
     }
     if row.is_null() {
         return;
     }
-    let state = unsafe { &*(context.cast::<WindowsWatchState>()) };
-    let corrected = corrected_route_notification_row(unsafe { &*row });
-    if let Ok(Some(route)) = row_to_route(&corrected) {
-        let event = Event::Route {
-            id: route.id,
-            kind: change_kind(notification),
-        };
-        if state.filter.matches(event) {
-            let _ = state.sender.send(event, Event::resync_all());
+    in_watch_callback(|| {
+        let corrected = corrected_route_notification_row(unsafe { &*row });
+        if let Ok(Some(route)) = row_to_route(&corrected) {
+            state.deliver(Event::Route {
+                id: route.id,
+                kind: change_kind(notification),
+            });
         }
-    }
+    });
 }
 
-unsafe extern "system" fn interface_change_callback(
+unsafe extern "system" fn interface_change_callback<S: WatchSink>(
     context: *const c_void,
-    row: *const windows::Win32::NetworkManagement::IpHelper::MIB_IPINTERFACE_ROW,
+    row: *const MIB_IPINTERFACE_ROW,
     notification: MIB_NOTIFICATION_TYPE,
 ) {
     if context.is_null() {
         return;
     }
+    let state = unsafe { &*context.cast::<WindowsWatchState<S>>() };
     if notification == MibInitialNotification {
-        signal_registration_ready(context);
+        state.readiness.signal();
         return;
     }
     if row.is_null() {
         return;
     }
-    let state = unsafe { &*(context.cast::<WindowsWatchState>()) };
-    let row = unsafe { &*row };
-    let event = Event::Interface {
-        id: Id::new(row.InterfaceIndex as u64),
-        kind: change_kind(notification),
-    };
-    if state.filter.matches(event) {
-        let _ = state.sender.send(event, Event::resync_all());
-    }
+    in_watch_callback(|| {
+        state.deliver(Event::Interface {
+            id: Id::new(unsafe { (*row).InterfaceIndex } as u64),
+            kind: change_kind(notification),
+        });
+    });
 }
 
-unsafe extern "system" fn address_change_callback(
+unsafe extern "system" fn address_change_callback<S: WatchSink>(
     context: *const c_void,
     row: *const MIB_UNICASTIPADDRESS_ROW,
     notification: MIB_NOTIFICATION_TYPE,
@@ -1532,108 +1516,92 @@ unsafe extern "system" fn address_change_callback(
     if context.is_null() {
         return;
     }
+    let state = unsafe { &*context.cast::<WindowsWatchState<S>>() };
     if notification == MibInitialNotification {
-        signal_registration_ready(context);
+        state.readiness.signal();
         return;
     }
     if row.is_null() {
         return;
     }
-    let state = unsafe { &*(context.cast::<WindowsWatchState>()) };
-    let corrected = complete_address_notification_row(unsafe { &*row }, notification);
-    if let Some(address) = row_to_interface_address(&corrected) {
-        let event = Event::Address {
-            id: address.id,
-            kind: change_kind(notification),
-        };
-        if state.filter.matches(event) {
-            let _ = state.sender.send(event, Event::resync_all());
+    in_watch_callback(|| {
+        let corrected = complete_address_notification_row(unsafe { &*row }, notification);
+        if let Some(address) = row_to_interface_address(&corrected) {
+            state.deliver(Event::Address {
+                id: address.id,
+                kind: change_kind(notification),
+            });
         }
-    }
+    });
 }
 
-#[cfg(feature = "async")]
-unsafe extern "system" fn async_route_change_callback(
-    context: *const c_void,
-    row: *const MIB_IPFORWARD_ROW2,
-    notification: MIB_NOTIFICATION_TYPE,
-) {
-    if context.is_null() {
-        return;
-    }
-    if notification == MibInitialNotification {
-        signal_registration_ready(context);
-        return;
-    }
-    if row.is_null() {
-        return;
-    }
-    let state = unsafe { &*(context.cast::<WindowsAsyncWatchState>()) };
-    let corrected = corrected_route_notification_row(unsafe { &*row });
-    if let Ok(Some(route)) = row_to_route(&corrected) {
-        let event = Event::Route {
-            id: route.id,
-            kind: change_kind(notification),
-        };
-        if state.filter.matches(event) {
-            let _ = state.sender.send(event, Event::resync_all);
-        }
-    }
-}
-
-#[cfg(feature = "async")]
-unsafe extern "system" fn async_interface_change_callback(
-    context: *const c_void,
-    row: *const windows::Win32::NetworkManagement::IpHelper::MIB_IPINTERFACE_ROW,
-    notification: MIB_NOTIFICATION_TYPE,
-) {
-    if context.is_null() {
-        return;
-    }
-    if notification == MibInitialNotification {
-        signal_registration_ready(context);
-        return;
-    }
-    if row.is_null() {
-        return;
-    }
-    let state = unsafe { &*(context.cast::<WindowsAsyncWatchState>()) };
-    let event = Event::Interface {
-        id: Id::new(unsafe { (*row).InterfaceIndex } as u64),
-        kind: change_kind(notification),
+fn register_watch<S: WatchSink>(sender: S, filter: EventFilter) -> Result<WindowsWatch<S>> {
+    let routes = filter.selects_domain(EventDomain::Route);
+    let interfaces = filter.selects_domain(EventDomain::Interface);
+    let addresses = filter.selects_domain(EventDomain::Address);
+    let expected = usize::from(routes) + usize::from(interfaces) + usize::from(addresses);
+    let mut watch = WindowsWatch {
+        state: Box::into_raw(Box::new(WindowsWatchState {
+            sender,
+            filter,
+            readiness: RegistrationReadiness::new(expected),
+        })),
+        route: HANDLE::default(),
+        interface: HANDLE::default(),
+        address: HANDLE::default(),
     };
-    if state.filter.matches(event) {
-        let _ = state.sender.send(event, Event::resync_all);
-    }
-}
 
-#[cfg(feature = "async")]
-unsafe extern "system" fn async_address_change_callback(
-    context: *const c_void,
-    row: *const MIB_UNICASTIPADDRESS_ROW,
-    notification: MIB_NOTIFICATION_TYPE,
-) {
-    if context.is_null() {
-        return;
-    }
-    if notification == MibInitialNotification {
-        signal_registration_ready(context);
-        return;
-    }
-    if row.is_null() {
-        return;
-    }
-    let state = unsafe { &*(context.cast::<WindowsAsyncWatchState>()) };
-    let corrected = complete_address_notification_row(unsafe { &*row }, notification);
-    if let Some(address) = row_to_interface_address(&corrected) {
-        let event = Event::Address {
-            id: address.id,
-            kind: change_kind(notification),
+    // Ownership is established before the first registration. Any later
+    // failure drops the same guard and cancels all acquired handles.
+    if routes {
+        let status = unsafe {
+            NotifyRouteChange2(
+                AF_UNSPEC,
+                Some(route_change_callback::<S>),
+                watch.state.cast(),
+                1,
+                &mut watch.route,
+            )
         };
-        if state.filter.matches(event) {
-            let _ = state.sender.send(event, Event::resync_all);
+        if status.0 != 0 {
+            return Err(Error::Platform(PlatformErrorCode::Windows(status.0)));
         }
     }
+    if interfaces {
+        let status = unsafe {
+            NotifyIpInterfaceChange(
+                AF_UNSPEC,
+                Some(interface_change_callback::<S>),
+                Some(watch.state.cast()),
+                1,
+                &mut watch.interface,
+            )
+        };
+        if status.0 != 0 {
+            return Err(Error::Platform(PlatformErrorCode::Windows(status.0)));
+        }
+    }
+    if addresses {
+        let status = unsafe {
+            NotifyUnicastIpAddressChange(
+                AF_UNSPEC,
+                Some(address_change_callback::<S>),
+                Some(watch.state.cast()),
+                1,
+                &mut watch.address,
+            )
+        };
+        if status.0 != 0 {
+            return Err(Error::Platform(PlatformErrorCode::Windows(status.0)));
+        }
+    }
+    if !unsafe { &*watch.state }
+        .readiness
+        .wait(REGISTRATION_READY_TIMEOUT)
+    {
+        return Err(Error::Platform(PlatformErrorCode::Windows(ERROR_TIMEOUT)));
+    }
+    Ok(watch)
 }
 
 impl CapabilityProvider for WindowsBackend {
@@ -1676,87 +1644,7 @@ impl EventProvider for WindowsBackend {
             return Err(Error::Unsupported);
         }
         let (sender, receiver) = EventReceiver::bounded();
-        let state = Box::into_raw(Box::new(WindowsWatchState { sender, filter }));
-        // Three registrations below, so three `MibInitialNotification`
-        // confirmations are expected before this watcher is considered
-        // live. See `RegistrationReadiness` for the full rationale.
-        let readiness = register_readiness(state.cast(), 3);
-        let mut route = HANDLE::default();
-        let mut interface = HANDLE::default();
-        let mut address = HANDLE::default();
-
-        let status = unsafe {
-            NotifyRouteChange2(
-                AF_UNSPEC,
-                Some(route_change_callback),
-                state.cast(),
-                1,
-                &mut route,
-            )
-        };
-        if status.0 != 0 {
-            unsafe {
-                unregister_readiness(state.cast());
-                drop(Box::from_raw(state));
-            }
-            return Err(Error::Platform(PlatformErrorCode::Windows(status.0)));
-        }
-
-        let status = unsafe {
-            NotifyIpInterfaceChange(
-                AF_UNSPEC,
-                Some(interface_change_callback),
-                Some(state.cast()),
-                1,
-                &mut interface,
-            )
-        };
-        if status.0 != 0 {
-            unsafe {
-                WindowsWatch::cancel(route);
-                unregister_readiness(state.cast());
-                drop(Box::from_raw(state));
-            }
-            return Err(Error::Platform(PlatformErrorCode::Windows(status.0)));
-        }
-
-        let status = unsafe {
-            NotifyUnicastIpAddressChange(
-                AF_UNSPEC,
-                Some(address_change_callback),
-                Some(state.cast()),
-                1,
-                &mut address,
-            )
-        };
-        if status.0 != 0 {
-            unsafe {
-                WindowsWatch::cancel(route);
-                WindowsWatch::cancel(interface);
-                unregister_readiness(state.cast());
-                drop(Box::from_raw(state));
-            }
-            return Err(Error::Platform(PlatformErrorCode::Windows(status.0)));
-        }
-
-        if !readiness.wait(REGISTRATION_READY_TIMEOUT) {
-            unsafe {
-                WindowsWatch::cancel(route);
-                WindowsWatch::cancel(interface);
-                WindowsWatch::cancel(address);
-                unregister_readiness(state.cast());
-                drop(Box::from_raw(state));
-            }
-            return Err(Error::Platform(PlatformErrorCode::Windows(ERROR_TIMEOUT)));
-        }
-        unregister_readiness(state.cast());
-
-        Ok(receiver.with_subscription(WindowsWatch {
-            state,
-            route,
-            interface,
-            address,
-        }))
+        Ok(receiver.with_subscription(register_watch(sender, filter)?))
     }
 }
 
@@ -1909,84 +1797,7 @@ impl AsyncEventProvider for WindowsBackend {
             return Err(Error::Unsupported);
         }
         let (sender, receiver) = AsyncEventReceiver::bounded();
-        let state = Box::into_raw(Box::new(WindowsAsyncWatchState { sender, filter }));
-        // Three registrations below, so three `MibInitialNotification`
-        // confirmations are expected before this watcher is considered
-        // live. See `RegistrationReadiness` for the full rationale.
-        let readiness = register_readiness(state.cast(), 3);
-        let mut route = HANDLE::default();
-        let mut interface = HANDLE::default();
-        let mut address = HANDLE::default();
-        let status = unsafe {
-            NotifyRouteChange2(
-                AF_UNSPEC,
-                Some(async_route_change_callback),
-                state.cast(),
-                1,
-                &mut route,
-            )
-        };
-        if status.0 != 0 {
-            unsafe {
-                unregister_readiness(state.cast());
-                drop(Box::from_raw(state));
-            }
-            return Err(Error::Platform(PlatformErrorCode::Windows(status.0)));
-        }
-        let status = unsafe {
-            NotifyIpInterfaceChange(
-                AF_UNSPEC,
-                Some(async_interface_change_callback),
-                Some(state.cast()),
-                1,
-                &mut interface,
-            )
-        };
-        if status.0 != 0 {
-            unsafe {
-                WindowsWatch::cancel(route);
-                unregister_readiness(state.cast());
-                drop(Box::from_raw(state));
-            }
-            return Err(Error::Platform(PlatformErrorCode::Windows(status.0)));
-        }
-        let status = unsafe {
-            NotifyUnicastIpAddressChange(
-                AF_UNSPEC,
-                Some(async_address_change_callback),
-                Some(state.cast()),
-                1,
-                &mut address,
-            )
-        };
-        if status.0 != 0 {
-            unsafe {
-                WindowsWatch::cancel(route);
-                WindowsWatch::cancel(interface);
-                unregister_readiness(state.cast());
-                drop(Box::from_raw(state));
-            }
-            return Err(Error::Platform(PlatformErrorCode::Windows(status.0)));
-        }
-
-        if !readiness.wait(REGISTRATION_READY_TIMEOUT) {
-            unsafe {
-                WindowsWatch::cancel(route);
-                WindowsWatch::cancel(interface);
-                WindowsWatch::cancel(address);
-                unregister_readiness(state.cast());
-                drop(Box::from_raw(state));
-            }
-            return Err(Error::Platform(PlatformErrorCode::Windows(ERROR_TIMEOUT)));
-        }
-        unregister_readiness(state.cast());
-
-        Ok(receiver.with_subscription(WindowsAsyncWatch {
-            state,
-            route,
-            interface,
-            address,
-        }))
+        Ok(receiver.with_subscription(register_watch(sender, filter)?))
     }
 }
 
@@ -2348,12 +2159,70 @@ mod tests {
         assert!(matches!(error, Error::InvalidState));
     }
 
+    #[cfg(feature = "async")]
+    #[test]
+    fn native_callback_uses_shared_async_channel_and_filter() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let (sender, mut receiver) = AsyncEventReceiver::bounded();
+        let state = WindowsWatchState {
+            sender,
+            filter: EventFilter::none().interface(Id::new(7)),
+            readiness: RegistrationReadiness::new(1),
+        };
+        let mut row = MIB_IPINTERFACE_ROW {
+            InterfaceIndex: 8,
+            ..Default::default()
+        };
+        unsafe {
+            interface_change_callback::<AsyncEventSender<Event>>(
+                (&raw const state).cast(),
+                std::ptr::null(),
+                MibInitialNotification,
+            );
+            interface_change_callback::<AsyncEventSender<Event>>(
+                (&raw const state).cast(),
+                &raw const row,
+                MibParameterNotification,
+            );
+        }
+        assert!(state.readiness.wait(Duration::ZERO));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut receiver).poll_recv(&mut cx).is_pending());
+        row.InterfaceIndex = 7;
+        unsafe {
+            interface_change_callback::<AsyncEventSender<Event>>(
+                (&raw const state).cast(),
+                &raw const row,
+                MibParameterNotification,
+            );
+        }
+        assert!(matches!(
+            Pin::new(&mut receiver).poll_recv(&mut cx),
+            Poll::Ready(Some(Ok(Event::Interface { id, kind: ChangeKind::Changed })))
+                if id == Id::new(7)
+        ));
+    }
+
+    #[test]
+    fn empty_filter_creates_no_native_registrations() {
+        let (sender, _receiver) = EventReceiver::<Event>::bounded();
+        let watch = register_watch(sender, EventFilter::none()).unwrap();
+        assert!(watch.route.is_invalid());
+        assert!(watch.interface.is_invalid());
+        assert!(watch.address.is_invalid());
+    }
+
     #[test]
     fn interface_change_fixture_uses_native_changed_event_and_filter() {
         let (sender, receiver) = EventReceiver::bounded();
         let state = WindowsWatchState {
             sender,
             filter: EventFilter::none().interface(Id::new(7)),
+            readiness: RegistrationReadiness::new(0),
         };
         let row = MIB_IPINTERFACE_ROW {
             InterfaceIndex: 7,
@@ -2361,7 +2230,7 @@ mod tests {
         };
 
         unsafe {
-            interface_change_callback(
+            interface_change_callback::<EventSender<Event>>(
                 (&raw const state).cast(),
                 &raw const row,
                 MibParameterNotification,
@@ -2516,10 +2385,11 @@ mod tests {
         let state = WindowsWatchState {
             sender,
             filter: EventFilter::none().route(observed.id),
+            readiness: RegistrationReadiness::new(0),
         };
         unsafe {
-            route_change_callback((&raw const state).cast(), &raw const row, MibAddInstance);
-            route_change_callback((&raw const state).cast(), &raw const row, MibDeleteInstance);
+            route_change_callback::<EventSender<Event>>((&raw const state).cast(), &raw const row, MibAddInstance);
+            route_change_callback::<EventSender<Event>>((&raw const state).cast(), &raw const row, MibDeleteInstance);
         }
         assert_eq!(
             receiver.try_recv().expect("add callback succeeded"),
@@ -2558,10 +2428,11 @@ mod tests {
         let state = WindowsWatchState {
             sender,
             filter: EventFilter::none().address(observed.id),
+            readiness: RegistrationReadiness::new(0),
         };
         unsafe {
-            address_change_callback((&raw const state).cast(), &raw const row, MibAddInstance);
-            address_change_callback((&raw const state).cast(), &raw const row, MibDeleteInstance);
+            address_change_callback::<EventSender<Event>>((&raw const state).cast(), &raw const row, MibAddInstance);
+            address_change_callback::<EventSender<Event>>((&raw const state).cast(), &raw const row, MibDeleteInstance);
         }
         assert_eq!(
             receiver.try_recv().expect("add callback succeeded"),
