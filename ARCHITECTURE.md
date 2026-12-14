@@ -1191,3 +1191,10 @@ nonblocking PF_ROUTE subscriptions, with cancellation through TaskGuard.
 The synchronous control plane remains separate. Native runtime injection
 is optional during the transition; existing blocking watcher paths are
 not yet removed.
+
+Darwin sync, thread-backed async and reactor-backed async subscriptions now
+share a socket constructor, aligned receive buffer, datagram parser and sink
+contract. Truncated notifications and ENOBUFS request resynchronization.
+Windows sync/async subscriptions share a generic callback context and register
+only selected IP Helper domains; cancellation is RAII-owned. A failed native
+cancellation retains the callback context rather than risking use-after-free.

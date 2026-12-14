@@ -2388,8 +2388,16 @@ mod tests {
             readiness: RegistrationReadiness::new(0),
         };
         unsafe {
-            route_change_callback::<EventSender<Event>>((&raw const state).cast(), &raw const row, MibAddInstance);
-            route_change_callback::<EventSender<Event>>((&raw const state).cast(), &raw const row, MibDeleteInstance);
+            route_change_callback::<EventSender<Event>>(
+                (&raw const state).cast(),
+                &raw const row,
+                MibAddInstance,
+            );
+            route_change_callback::<EventSender<Event>>(
+                (&raw const state).cast(),
+                &raw const row,
+                MibDeleteInstance,
+            );
         }
         assert_eq!(
             receiver.try_recv().expect("add callback succeeded"),
@@ -2431,8 +2439,16 @@ mod tests {
             readiness: RegistrationReadiness::new(0),
         };
         unsafe {
-            address_change_callback::<EventSender<Event>>((&raw const state).cast(), &raw const row, MibAddInstance);
-            address_change_callback::<EventSender<Event>>((&raw const state).cast(), &raw const row, MibDeleteInstance);
+            address_change_callback::<EventSender<Event>>(
+                (&raw const state).cast(),
+                &raw const row,
+                MibAddInstance,
+            );
+            address_change_callback::<EventSender<Event>>(
+                (&raw const state).cast(),
+                &raw const row,
+                MibDeleteInstance,
+            );
         }
         assert_eq!(
             receiver.try_recv().expect("add callback succeeded"),

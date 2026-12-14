@@ -869,10 +869,15 @@ fn ift_type_to_kind(sdl_type: libc::c_uchar) -> InterfaceKind {
 /// `AF_INET`/`AF_INET6` entries this function ignores).
 unsafe fn link_entry_to_interface(entry: &libc::ifaddrs) -> Option<Interface> {
     let sa = entry.ifa_addr;
-    if sa.is_null() || unsafe { (*sa).sa_family } as i32 != libc::AF_LINK {
+    if sa.is_null() {
         return None;
     }
-    let sdl = unsafe { &*(sa as *const libc::sockaddr_dl) };
+    // SAFETY: getifaddrs supplies a sockaddr with its native declared length.
+    let len = usize::from(unsafe { *sa.cast::<u8>() });
+    let bytes = unsafe { std::slice::from_raw_parts(sa.cast::<u8>(), len) };
+    if bytes.len() < 8 || i32::from(bytes[1]) != libc::AF_LINK {
+        return None;
+    }
 
     let name = if entry.ifa_name.is_null() {
         String::new()
@@ -882,8 +887,6 @@ unsafe fn link_entry_to_interface(entry: &libc::ifaddrs) -> Option<Interface> {
             .into_owned()
     };
 
-    // getifaddrs supplies a native sockaddr whose first byte is its length.
-    let bytes = unsafe { std::slice::from_raw_parts(sa.cast::<u8>(), usize::from(sdl.sdl_len)) };
     let mac = link_lattice_backend_darwin::mac_from_sockaddr_dl(bytes);
 
     let admin_state = if entry.ifa_flags & (libc::IFF_UP as u32) != 0 {
@@ -905,8 +908,8 @@ unsafe fn link_entry_to_interface(entry: &libc::ifaddrs) -> Option<Interface> {
         (false, _) => OperationalState::Down,
     };
 
-    let index = sdl.sdl_index as u32;
-    let kind = ift_type_to_kind(sdl.sdl_type);
+    let index = u32::from(u16::from_ne_bytes([bytes[2], bytes[3]]));
+    let kind = ift_type_to_kind(bytes[4]);
 
     let mut interface = Interface::new(Id::new(index as u64), index, name, kind)
         .with_admin_state(admin_state)
@@ -2188,6 +2191,159 @@ impl CapabilityProvider for DarwinBackend {
     }
 }
 
+enum WatchSink {
+    Sync(net_lattice_platform::EventSender<Event>),
+    #[cfg(feature = "async")]
+    Async(net_lattice_platform::AsyncEventSender<Event>),
+}
+
+impl WatchSink {
+    fn send(&self, event: Event) -> bool {
+        match self {
+            Self::Sync(sender) => sender.send(event, Event::resync_all()),
+            #[cfg(feature = "async")]
+            Self::Async(sender) => sender.send(event, Event::resync_all),
+        }
+    }
+
+    fn error(&self, error: Error) {
+        match self {
+            Self::Sync(sender) => {
+                let _ = sender.send_error(error);
+            }
+            #[cfg(feature = "async")]
+            Self::Async(sender) => {
+                let _ = sender.send_error(error);
+            }
+        }
+    }
+}
+
+fn subscription_socket() -> Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    // Always use a separate descriptor from the control plane. Both
+    // synchronous and asynchronous readers use nonblocking I/O.
+    let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_UNSPEC) };
+    if fd < 0 {
+        return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
+    }
+    // SAFETY: socket returned a fresh descriptor with unique ownership.
+    let socket = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+    {
+        return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
+    }
+    Ok(socket)
+}
+
+// None indicates a truncated datagram. The buffer remains aligned and is
+// reused by all watcher modes.
+fn receive_route_datagram(
+    socket: &std::os::fd::OwnedFd,
+    buffer: &mut [libc::c_long],
+) -> io::Result<Option<usize>> {
+    use std::os::fd::AsRawFd;
+
+    let mut iov = libc::iovec {
+        iov_base: buffer.as_mut_ptr().cast(),
+        iov_len: mem::size_of_val(buffer),
+    };
+    // SAFETY: msghdr is zero-initializable; the optional pointers remain null.
+    let mut message: libc::msghdr = unsafe { mem::zeroed() };
+    message.msg_iov = &mut iov;
+    message.msg_iovlen = 1;
+    // SAFETY: the live fd, message and writable buffer remain valid.
+    let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if message.msg_flags & libc::MSG_TRUNC != 0 || n as usize > iov.iov_len {
+        return Ok(None);
+    }
+    Ok(Some(n as usize))
+}
+
+fn handle_route_datagram(
+    received: io::Result<Option<usize>>,
+    buffer: &[libc::c_long],
+    filter: &EventFilter,
+    sink: &WatchSink,
+) -> bool {
+    match received {
+        Ok(Some(0)) => {
+            sink.error(Error::Disconnected);
+            false
+        }
+        Ok(Some(n)) => deliver_route_events(buffer, n, filter, sink),
+        Ok(None) => sink.send(Event::resync_all()),
+        Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
+            sink.send(Event::resync_all())
+        }
+        Err(error) => {
+            sink.error(Error::Platform(io_error_code(&error)));
+            false
+        }
+    }
+}
+
+fn start_thread_watch(filter: EventFilter, sink: WatchSink) -> Result<DarwinWatch> {
+    use std::os::fd::AsRawFd;
+
+    let socket = subscription_socket()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let thread = thread::Builder::new()
+        .name("net-lattice-route".into())
+        .spawn(move || {
+            let words = RTM_MAXSIZE.div_ceil(mem::size_of::<libc::c_long>());
+            let mut buffer = vec![0 as libc::c_long; words];
+            while !thread_stop.load(Ordering::Acquire) {
+                let mut descriptor = libc::pollfd {
+                    fd: socket.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut descriptor, 1, 200) };
+                if ready == 0 {
+                    continue;
+                }
+                if ready < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    sink.error(Error::Platform(io_error_code(&error)));
+                    break;
+                }
+                if descriptor.revents & (libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    sink.error(Error::Disconnected);
+                    break;
+                }
+                let received = receive_route_datagram(&socket, &mut buffer);
+                if received.as_ref().is_err_and(|error| {
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    )
+                }) {
+                    continue;
+                }
+                if !handle_route_datagram(received, &buffer, &filter, &sink) {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| Error::Platform(io_error_code(&error)))?;
+    Ok(DarwinWatch {
+        stop,
+        thread: Some(thread),
+    })
+}
+
 impl EventProvider for DarwinBackend {
     type Event = Event;
     type EventFilter = EventFilter;
@@ -2195,92 +2351,24 @@ impl EventProvider for DarwinBackend {
     fn watch(&self) -> Result<EventReceiver<Self::Event>> {
         self.watch_filtered(EventFilter::ALL)
     }
+
     fn watch_filtered(&self, filter: Self::EventFilter) -> Result<EventReceiver<Self::Event>> {
-        // Never read from `self.fd`: it carries replies to this backend's
-        // route mutations as well as system broadcasts. A dedicated socket
-        // makes this subscription independent and avoids stealing replies
-        // from route operations.
-        let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_UNSPEC) };
-        if fd < 0 {
-            return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
-        }
-
         let (sender, receiver) = EventReceiver::bounded();
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            // `c_long` gives this receive buffer at least the alignment of all
-            // PF_ROUTE headers. The native parsers below can then safely view
-            // each 4-byte-aligned message as its concrete header type.
-            let words = RTM_MAXSIZE.div_ceil(mem::size_of::<libc::c_long>());
-            let mut buffer = vec![0 as libc::c_long; words];
-            while !thread_stop.load(Ordering::Acquire) {
-                let mut poll_fd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let ready = unsafe { libc::poll(&mut poll_fd, 1, 200) };
-                if ready == 0
-                    || (ready < 0
-                        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted)
-                {
-                    continue;
-                }
-                if ready < 0 {
-                    break;
-                }
-                let received =
-                    unsafe { libc::recv(fd, buffer.as_mut_ptr().cast(), RTM_MAXSIZE, 0) };
-                if received <= 0 {
-                    if received < 0
-                        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-                    {
-                        continue;
-                    }
-                    break;
-                }
-                let mut offset = 0usize;
-                let received = received as usize;
-                while offset + mem::size_of::<RouteMessageHeader>() <= received {
-                    let message = unsafe { buffer.as_ptr().cast::<u8>().add(offset) };
-                    let common =
-                        unsafe { std::ptr::read_unaligned(message.cast::<RouteMessageHeader>()) };
-                    let len = common.msg_len as usize;
-                    if len < mem::size_of::<RouteMessageHeader>() || offset + len > received {
-                        break;
-                    }
-                    if common.version == RTM_VERSION
-                        && let Some(event) = unsafe { route_socket_message_to_event(message, len) }
-                        && filter.matches(event)
-                        && !sender.send(event, Event::resync_all())
-                    {
-                        unsafe { libc::close(fd) };
-                        return;
-                    }
-                    offset += (len + 3) & !3;
-                }
-            }
-            unsafe { libc::close(fd) };
-        });
-
-        Ok(receiver.with_subscription(DarwinWatch {
-            stop,
-            thread: Some(thread),
-        }))
+        if filter.is_empty() {
+            return Ok(receiver.with_subscription(sender));
+        }
+        let watch = start_thread_watch(filter, WatchSink::Sync(sender))?;
+        Ok(receiver.with_subscription(watch))
     }
 }
 
-/// Darwin has a native `PF_ROUTE` push subscription for neighbor-table
-/// changes (see [`EventProvider::watch_filtered`] above), so it has no
-/// addition-tier workaround to offer — the default `AdditionProvider`
-/// methods (report no additions, reject any `watch_addition` request) are
-/// exactly correct here at zero extra code.
+/// Darwin has native PF_ROUTE neighbor notifications and needs no polling
+/// addition.
 impl AdditionProvider for DarwinBackend {}
 
 /// With an injected runtime, PF_ROUTE uses the shared native kqueue reactor.
-/// Without one, the existing dedicated reader remains available. Both paths
-/// deliver events through the Async Lattice channel.
+/// Without one, the dedicated reader remains available. All paths share
+/// the same native message decoder and subscription socket setup.
 #[cfg(feature = "async")]
 impl AsyncEventProvider for DarwinBackend {
     type Event = Event;
@@ -2290,70 +2378,12 @@ impl AsyncEventProvider for DarwinBackend {
         if let Some(runtime) = &self.runtime {
             return watch_native_async(filter, runtime);
         }
-        let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_UNSPEC) };
-        if fd < 0 {
-            return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
-        }
         let (sender, receiver) = AsyncEventReceiver::bounded();
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            let words = RTM_MAXSIZE.div_ceil(mem::size_of::<libc::c_long>());
-            let mut buffer = vec![0 as libc::c_long; words];
-            while !thread_stop.load(Ordering::Acquire) {
-                let mut poll_fd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let ready = unsafe { libc::poll(&mut poll_fd, 1, 200) };
-                if ready == 0
-                    || (ready < 0
-                        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted)
-                {
-                    continue;
-                }
-                if ready < 0 {
-                    break;
-                }
-                let received =
-                    unsafe { libc::recv(fd, buffer.as_mut_ptr().cast(), RTM_MAXSIZE, 0) };
-                if received <= 0 {
-                    if received < 0
-                        && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-                    {
-                        continue;
-                    }
-                    break;
-                }
-                let mut offset = 0usize;
-                let received = received as usize;
-                while offset + mem::size_of::<RouteMessageHeader>() <= received {
-                    let message = unsafe { buffer.as_ptr().cast::<u8>().add(offset) };
-                    let common =
-                        unsafe { std::ptr::read_unaligned(message.cast::<RouteMessageHeader>()) };
-                    let len = common.msg_len as usize;
-                    if len < mem::size_of::<RouteMessageHeader>() || offset + len > received {
-                        break;
-                    }
-                    if common.version == RTM_VERSION
-                        && let Some(event) = unsafe { route_socket_message_to_event(message, len) }
-                        && filter.matches(event)
-                        && !sender.send(event, Event::resync_all)
-                    {
-                        unsafe { libc::close(fd) };
-                        return;
-                    }
-                    offset += (len + 3) & !3;
-                }
-            }
-            unsafe { libc::close(fd) };
-            let _ = sender.send_error(Error::Disconnected);
-        });
-        Ok(receiver.with_subscription(DarwinWatch {
-            stop,
-            thread: Some(thread),
-        }))
+        if filter.is_empty() {
+            return Ok(receiver.with_subscription(sender));
+        }
+        let watch = start_thread_watch(filter, WatchSink::Async(sender))?;
+        Ok(receiver.with_subscription(watch))
     }
 }
 
@@ -2363,31 +2393,17 @@ fn watch_native_async(
     runtime: &async_lattice::native::RuntimeHandle,
 ) -> Result<AsyncEventReceiver<Event>> {
     use async_lattice::executor::TaskSpawner;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    // The subscription owns a dedicated socket; control-plane replies remain
-    // isolated on the backend's original descriptor.
-    let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_UNSPEC) };
-    if fd < 0 {
-        return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
-    }
-    // SAFETY: socket returned a new descriptor with unique ownership.
-    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0
-        || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-        || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
-    {
-        return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
+    let (sender, receiver) = AsyncEventReceiver::bounded();
+    if filter.is_empty() {
+        return Ok(receiver.with_subscription(sender));
     }
     let source = runtime
         .reactor()
-        .register(socket)
+        .register(subscription_socket()?)
         .map_err(|error| Error::Platform(io_error_code(&error)))?;
-    let (sender, receiver) = AsyncEventReceiver::bounded();
+    let sink = WatchSink::Async(sender);
     let task = runtime.spawn_guarded(async move {
-        // Keep one aligned buffer per subscription, not one allocation per
-        // message. The decoder rejects incomplete declared messages.
         let words = RTM_MAXSIZE.div_ceil(mem::size_of::<libc::c_long>());
         let mut buffer = vec![0 as libc::c_long; words];
         let mut budget = 0;
@@ -2408,42 +2424,9 @@ fn watch_native_async(
             }
             budget += 1;
             let received = source
-                .read_with(|socket| {
-                    // SAFETY: the live fd and aligned buffer remain valid
-                    // for this nonblocking call.
-                    let n = unsafe {
-                        libc::recv(
-                            socket.as_raw_fd(),
-                            buffer.as_mut_ptr().cast(),
-                            RTM_MAXSIZE,
-                            0,
-                        )
-                    };
-                    if n < 0 {
-                        Err(io::Error::last_os_error())
-                    } else {
-                        Ok(n as usize)
-                    }
-                })
+                .read_with(|socket| receive_route_datagram(socket, &mut buffer))
                 .await;
-            let received = match received {
-                Ok(0) => {
-                    let _ = sender.send_error(Error::Disconnected);
-                    break;
-                }
-                Ok(n) => n,
-                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                    if !sender.send(Event::resync_all(), Event::resync_all) {
-                        break;
-                    }
-                    continue;
-                }
-                Err(error) => {
-                    let _ = sender.send_error(Error::Platform(io_error_code(&error)));
-                    break;
-                }
-            };
-            if !deliver_native_route_events(&buffer, received, &filter, &sender) {
+            if !handle_route_datagram(received, &buffer, &filter, &sink) {
                 break;
             }
         }
@@ -2451,33 +2434,32 @@ fn watch_native_async(
     Ok(receiver.with_subscription(task))
 }
 
-#[cfg(feature = "async")]
-fn deliver_native_route_events(
+fn deliver_route_events(
     buffer: &[libc::c_long],
     received: usize,
     filter: &EventFilter,
-    sender: &net_lattice_platform::AsyncEventSender<Event>,
+    sink: &WatchSink,
 ) -> bool {
     let header = mem::size_of::<RouteMessageHeader>();
     if received > mem::size_of_val(buffer) {
-        return sender.send(Event::resync_all(), Event::resync_all);
+        return sink.send(Event::resync_all());
     }
     let mut offset = 0;
     while offset < received {
         if received - offset < header {
-            return sender.send(Event::resync_all(), Event::resync_all);
+            return sink.send(Event::resync_all());
         }
         // SAFETY: the common header fits inside the received buffer.
         let message = unsafe { buffer.as_ptr().cast::<u8>().add(offset) };
         let common = unsafe { std::ptr::read_unaligned(message.cast::<RouteMessageHeader>()) };
         let len = usize::from(common.msg_len);
         if len < header || len > received - offset {
-            return sender.send(Event::resync_all(), Event::resync_all);
+            return sink.send(Event::resync_all());
         }
         if common.version == RTM_VERSION
             && let Some(event) = unsafe { route_socket_message_to_event(message, len) }
             && filter.matches(event)
-            && !sender.send(event, Event::resync_all)
+            && !sink.send(event)
         {
             return false;
         }
@@ -2486,40 +2468,39 @@ fn deliver_native_route_events(
             if len == received - offset {
                 return true;
             }
-            return sender.send(Event::resync_all(), Event::resync_all);
+            return sink.send(Event::resync_all());
         }
         offset += aligned;
     }
     true
 }
 
-#[cfg(all(test, feature = "async"))]
+#[cfg(test)]
 mod native_watch_tests {
     use super::*;
-    use std::{
-        pin::Pin,
-        task::{Context, Poll, Waker},
-    };
 
     #[test]
     fn truncated_route_notification_requests_resynchronization() {
-        let (sender, mut receiver) = AsyncEventReceiver::bounded();
-        assert!(deliver_native_route_events(
+        let (sender, receiver) = EventReceiver::bounded();
+        assert!(deliver_route_events(
             &[0],
             1,
             &EventFilter::ALL,
-            &sender
+            &WatchSink::Sync(sender)
         ));
-        let mut context = Context::from_waker(Waker::noop());
         assert!(matches!(
-            Pin::new(&mut receiver).poll_recv(&mut context),
-            Poll::Ready(Some(Ok(Event::ResyncRequired { .. })))
+            receiver.try_recv(),
+            Ok(Some(Event::ResyncRequired { .. }))
         ));
     }
 
+    #[cfg(feature = "async")]
     #[test]
     fn native_watcher_is_owned_by_runtime() {
         let mut runtime = async_lattice::native::Runtime::new().unwrap();
+        let empty = watch_native_async(EventFilter::none(), &runtime.handle()).unwrap();
+        assert_eq!(runtime.task_count(), 0);
+        drop(empty);
         let receiver = watch_native_async(EventFilter::ALL, &runtime.handle()).unwrap();
         assert_eq!(runtime.task_count(), 1);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
