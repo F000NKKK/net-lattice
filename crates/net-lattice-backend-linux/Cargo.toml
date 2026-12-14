@@ -13,9 +13,10 @@ description = "Linux backend for Net Lattice: implements net-lattice-platform's 
 readme = "README.md"
 
 [features]
-async = ["net-lattice-platform/async"]
+async = ["net-lattice-platform/async", "dep:async-lattice"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+async-lattice = { workspace = true, features = ["linux"], optional = true }
 net-lattice-core = { workspace = true }
 net-lattice-ip = { workspace = true }
 net-lattice-model = { workspace = true }

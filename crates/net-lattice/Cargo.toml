@@ -16,7 +16,7 @@ readme = "README.md"
 linux = ["net-lattice-platform/linux", "net-lattice-async?/linux"]
 windows = ["net-lattice-platform/windows", "net-lattice-async?/windows"]
 macos = ["net-lattice-platform/macos", "net-lattice-async?/macos"]
-async = ["dep:net-lattice-async", "net-lattice-platform/async", "net-lattice-backend-linux/async", "net-lattice-backend-windows/async", "net-lattice-backend-darwin/async"]
+async = ["dep:async-lattice", "dep:net-lattice-async", "net-lattice-platform/async", "net-lattice-backend-linux/async", "net-lattice-backend-windows/async", "net-lattice-backend-darwin/async"]
 
 [dependencies]
 net-lattice-core = { workspace = true }
@@ -37,6 +37,7 @@ all-features = true
 targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+async-lattice = { workspace = true, features = ["linux"], optional = true }
 net-lattice-backend-linux = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]

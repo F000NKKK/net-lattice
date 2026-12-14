@@ -10,7 +10,7 @@ use net_lattice_model::event::{Event, EventFilter};
 #[cfg(feature = "async")]
 use net_lattice_platform::AsyncEventSender;
 use net_lattice_platform::EventSender;
-use netlink_sys::{Socket, protocols::NETLINK_ROUTE};
+use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
 use rtnetlink::packet_core::{NetlinkBuffer, NetlinkMessage, NetlinkPayload};
 use rtnetlink::packet_route::RouteNetlinkMessage;
 
@@ -72,7 +72,7 @@ fn platform(error: io::Error) -> Error {
     Error::Platform(PlatformErrorCode::Linux(error.raw_os_error().unwrap_or(0)))
 }
 
-pub(crate) fn start(filter: EventFilter, sink: Sink) -> Result<Watch> {
+fn subscribe() -> Result<Socket> {
     let mut socket = Socket::new(NETLINK_ROUTE).map_err(platform)?;
     socket.bind_auto().map_err(platform)?;
     for group in [
@@ -85,6 +85,11 @@ pub(crate) fn start(filter: EventFilter, sink: Sink) -> Result<Watch> {
     ] {
         socket.add_membership(group).map_err(platform)?;
     }
+    Ok(socket)
+}
+
+pub(crate) fn start(filter: EventFilter, sink: Sink) -> Result<Watch> {
+    let socket = subscribe()?;
     // SAFETY: eventfd has no pointer arguments and yields a new descriptor.
     let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     if fd < 0 {
@@ -120,6 +125,7 @@ fn run(socket: Socket, stop: &OwnedFd, filter: EventFilter, sink: &Sink) -> Resu
             revents: 0,
         },
     ];
+    let mut data = Vec::new();
     loop {
         // SAFETY: descriptors contains two valid pollfd entries.
         let ready = unsafe {
@@ -145,21 +151,7 @@ fn run(socket: Socket, stop: &OwnedFd, filter: EventFilter, sink: &Sink) -> Resu
         if descriptors[0].revents & (libc::POLLIN | libc::POLLERR) == 0 {
             continue;
         }
-        let mut data = Vec::new();
-        let (size, _) = match socket.recv_from(&mut data, libc::MSG_PEEK | libc::MSG_TRUNC) {
-            Ok(value) => value,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                if !sink.send(Event::resync_all()) {
-                    return Ok(());
-                }
-                continue;
-            }
-            Err(error) => return Err(platform(error)),
-        };
-        data.clear();
-        data.reserve(size);
-        let (read, from) = match socket.recv_from(&mut data, libc::MSG_TRUNC) {
+        let (read, from) = match receive(&socket, &mut data) {
             Ok(value) => value,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
@@ -180,6 +172,103 @@ fn run(socket: Socket, stop: &OwnedFd, filter: EventFilter, sink: &Sink) -> Resu
             continue;
         }
         if !deliver(&data, &filter, sink) {
+            return Ok(());
+        }
+    }
+}
+
+// One reader owns each socket, so the peek and consume refer to the same
+// datagram. The buffer allocation is retained across notifications.
+fn receive(socket: &Socket, data: &mut Vec<u8>) -> io::Result<(usize, SocketAddr)> {
+    data.clear();
+    let (size, _) = socket.recv_from(data, libc::MSG_PEEK | libc::MSG_TRUNC)?;
+    data.clear();
+    data.reserve(size);
+    socket.recv_from(data, libc::MSG_TRUNC)
+}
+
+#[cfg(feature = "async")]
+struct NativeSocket(Socket);
+
+#[cfg(feature = "async")]
+impl std::os::fd::AsFd for NativeSocket {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        // SAFETY: Socket owns the live descriptor for the whole borrow.
+        unsafe { std::os::fd::BorrowedFd::borrow_raw(self.0.as_raw_fd()) }
+    }
+}
+
+#[cfg(feature = "async")]
+pub(crate) fn start_async(
+    filter: EventFilter,
+    sink: Sink,
+    runtime: &async_lattice::native::RuntimeHandle,
+) -> Result<impl Send + 'static> {
+    use async_lattice::executor::TaskSpawner;
+
+    let socket = subscribe()?;
+    let fd = socket.as_raw_fd();
+    // SAFETY: fd is live; fcntl uses no pointer arguments for these commands.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(platform(io::Error::last_os_error()));
+    }
+    let source = runtime
+        .reactor()
+        .register(NativeSocket(socket))
+        .map_err(platform)?;
+    Ok(runtime.spawn_guarded(async move {
+        if let Err(error) = run_async(source, filter, &sink).await {
+            sink.error(error);
+        }
+    }))
+}
+
+#[cfg(feature = "async")]
+async fn run_async(
+    source: async_lattice::native::Registered<NativeSocket>,
+    filter: EventFilter,
+    sink: &Sink,
+) -> Result<()> {
+    let mut data = Vec::new();
+    let mut budget = 0;
+    loop {
+        // Bound each poll's work even when multicast traffic is continuous.
+        if budget == 64 {
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if yielded {
+                    std::task::Poll::Ready(())
+                } else {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+            budget = 0;
+        }
+        budget += 1;
+        let (read, from) = match source
+            .read_with(|socket| receive(&socket.0, &mut data))
+            .await
+        {
+            Ok(value) => value,
+            Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
+                if !sink.send(Event::resync_all()) {
+                    return Ok(());
+                }
+                continue;
+            }
+            Err(error) => return Err(platform(error)),
+        };
+        if read == 0 || read > data.len() {
+            if !sink.send(Event::resync_all()) {
+                return Ok(());
+            }
+            continue;
+        }
+        if from.port_number() == 0 && !deliver(&data, &filter, sink) {
             return Ok(());
         }
     }
@@ -257,6 +346,27 @@ mod tests {
             receiver.try_recv(),
             Ok(Some(Event::Interface { .. }))
         ));
+    }
+
+    #[cfg(feature = "async")]
+    #[test]
+    fn native_watcher_is_owned_by_the_injected_runtime() {
+        let mut runtime = async_lattice::native::Runtime::new().unwrap();
+        let (sender, receiver) = net_lattice_platform::AsyncEventReceiver::<Event>::bounded();
+        let watch = start_async(EventFilter::ALL, Sink::Async(sender), &runtime.handle()).unwrap();
+        assert_eq!(runtime.task_count(), 1);
+        let receiver = receiver.with_subscription(watch);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
+        assert_eq!(
+            runtime
+                .block_on_until(deadline, std::future::pending::<()>())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        drop(receiver);
+        runtime.shutdown();
+        assert_eq!(runtime.task_count(), 0);
     }
 
     #[test]

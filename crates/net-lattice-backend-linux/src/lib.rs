@@ -47,13 +47,28 @@ mod netlink_dump;
 /// The Linux Netlink-backed implementation of Net Lattice's provider traits.
 pub struct LinuxBackend {
     dump: std::sync::Mutex<netlink_dump::DumpSocket>,
+    #[cfg(feature = "async")]
+    runtime: Option<async_lattice::native::RuntimeHandle>,
 }
 
 impl LinuxBackend {
     /// Connects to the kernel over Netlink in the current network namespace.
     pub fn new() -> Result<Self> {
         let dump = std::sync::Mutex::new(netlink_dump::DumpSocket::open()?);
-        Ok(Self { dump })
+        Ok(Self {
+            dump,
+            #[cfg(feature = "async")]
+            runtime: None,
+        })
+    }
+    /// Connects using an application-owned Async Lattice runtime for
+    /// asynchronous Netlink subscriptions. No per-subscription worker thread
+    /// is created on this path. Synchronous control operations stay blocking.
+    #[cfg(feature = "async")]
+    pub fn with_runtime(runtime: async_lattice::native::RuntimeHandle) -> Result<Self> {
+        let mut backend = Self::new()?;
+        backend.runtime = Some(runtime);
+        Ok(backend)
     }
 }
 
@@ -928,11 +943,9 @@ impl EventProvider for LinuxBackend {
 /// `watch_addition` request) are exactly correct here at zero extra code.
 impl AdditionProvider for LinuxBackend {}
 
-/// Native async monitoring uses a Netlink multicast reader thread and an
-/// executor-independent event channel.
-///
-/// Unlike `net_lattice_async::from_receiver`, this implementation does not
-/// place a second adapter thread between the native receiver and the stream.
+/// Async monitoring uses the injected native Async Lattice reactor when
+/// configured; otherwise it uses the explicit thread-backed subscription.
+/// Both deliver through the shared Async Lattice event channel.
 #[cfg(feature = "async")]
 impl AsyncEventProvider for LinuxBackend {
     type Event = Event;
@@ -940,6 +953,10 @@ impl AsyncEventProvider for LinuxBackend {
 
     fn watch_async(&self, filter: Self::EventFilter) -> Result<AsyncEventReceiver<Self::Event>> {
         let (sender, receiver) = AsyncEventReceiver::bounded();
+        if let Some(runtime) = &self.runtime {
+            let watch = monitor::start_async(filter, monitor::Sink::Async(sender), runtime)?;
+            return Ok(receiver.with_subscription(watch));
+        }
         let watch = monitor::start(filter, monitor::Sink::Async(sender))?;
         Ok(receiver.with_subscription(watch))
     }
