@@ -324,7 +324,11 @@ fn row_to_route(row: &MIB_IPFORWARD_ROW2) -> Result<Option<Route>> {
         }
     };
 
-    let gateway = unsafe { sockaddr_inet_to_ip(&row.NextHop) }.map(std_ip_to_ip_address);
+    // IP Helper represents on-link routes by a zero next-hop address.
+    // Normalize it before synthesizing IDs so snapshots and callbacks agree.
+    let gateway = unsafe { sockaddr_inet_to_ip(&row.NextHop) }
+        .filter(|address| !address.is_unspecified())
+        .map(std_ip_to_ip_address);
 
     let interface_index = if row.InterfaceIndex != 0 {
         Some(row.InterfaceIndex)
@@ -342,6 +346,16 @@ fn row_to_route(row: &MIB_IPFORWARD_ROW2) -> Result<Option<Route>> {
         route = route.with_interface_index(interface_index);
     }
     Ok(Some(route))
+}
+
+fn route_matches_removal(existing: &Route, requested: &RouteConfig) -> bool {
+    let gateway = requested
+        .gateway
+        .filter(|address| !ip_address_to_std(*address).is_unspecified());
+    existing.destination == requested.destination
+        && existing.interface_index == requested.interface_index
+        && existing.gateway == gateway
+        && requested.metric.is_none_or(|metric| existing.metric == Some(metric))
 }
 
 impl RouteProvider for WindowsBackend {
@@ -417,9 +431,8 @@ impl RouteMutator for WindowsBackend {
                 );
                 let mut found = false;
                 for row in rows {
-                    if row.InterfaceIndex == route.interface_index.unwrap_or(0)
-                        && let Ok(Some(existing)) = row_to_route(row)
-                        && existing.destination == route.destination
+                    if let Ok(Some(existing)) = row_to_route(row)
+                        && route_matches_removal(&existing, &route)
                     {
                         let status = DeleteIpForwardEntry2(row);
                         if status.0 != 0 {
@@ -2355,6 +2368,59 @@ mod tests {
         assert_eq!(observed.state, NeighborState::Reachable);
         assert_eq!(observed.mac, Some(MacAddress::new([2, 0, 0, 0, 0, 0x16])));
         assert_eq!(observed.id, synthesize_neighbor_id(7, &expected_address));
+    }
+
+    #[test]
+    fn route_removal_distinguishes_next_hop_interface_and_requested_metric() {
+        let destination = Network::from(Ipv4Network::new(
+            Ipv4Address::new(192, 0, 2, 0),
+            Ipv4PrefixLength::new(24).unwrap(),
+        ));
+        let gateway = IpAddress::from(Ipv4Address::new(192, 0, 2, 1));
+        let other_gateway = IpAddress::from(Ipv4Address::new(192, 0, 2, 2));
+        let request = RouteConfig::new(destination)
+            .with_interface_index(7)
+            .with_gateway(gateway);
+        let observed = Route::new(RouteId::new(1), destination)
+            .with_interface_index(7)
+            .with_gateway(gateway)
+            .with_metric(42);
+        assert!(route_matches_removal(&observed, &request));
+        assert!(route_matches_removal(&observed, &request.with_metric(42)));
+        assert!(!route_matches_removal(&observed, &request.with_metric(43)));
+        assert!(!route_matches_removal(&observed, &request.with_gateway(other_gateway)));
+        assert!(!route_matches_removal(&observed, &request.with_interface_index(8)));
+        assert!(!route_matches_removal(
+            &observed,
+            &RouteConfig::new(destination).with_interface_index(7),
+        ));
+    }
+
+    #[test]
+    fn on_link_next_hop_normalizes_zero_for_both_address_families() {
+        for ip in [
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        ] {
+            let destination = match ip {
+                IpAddr::V4(address) => Network::from(Ipv4Network::new(
+                    address.into(),
+                    Ipv4PrefixLength::new(0).unwrap(),
+                )),
+                IpAddr::V6(address) => Network::from(net_lattice_ip::Ipv6Network::new(
+                    address.into(),
+                    net_lattice_ip::Ipv6PrefixLength::new(0).unwrap(),
+                )),
+            };
+            let request = RouteConfig::new(destination).with_interface_index(7);
+            let mut row = build_row(request);
+            let unspecified = row_to_route(&row).unwrap().unwrap();
+            row.NextHop = ip_to_sockaddr_inet(ip);
+            let zero = row_to_route(&row).unwrap().unwrap();
+            assert_eq!(zero.gateway, None);
+            assert_eq!(zero.id, unspecified.id);
+            assert!(route_matches_removal(&zero, &request));
+        }
     }
 
     #[test]
