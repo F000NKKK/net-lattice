@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
 use std::ptr::NonNull;
 use std::sync::mpsc;
@@ -39,8 +40,8 @@ use net_lattice_platform::{
 #[cfg(feature = "async")]
 use net_lattice_platform::{AsyncEventProvider, AsyncEventReceiver, AsyncEventSender};
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, ERROR_OBJECT_ALREADY_EXISTS, HANDLE,
-    WIN32_ERROR,
+    ERROR_ACCESS_DENIED, ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_NOT_ENOUGH_MEMORY,
+    ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, ERROR_OBJECT_ALREADY_EXISTS, HANDLE, WIN32_ERROR,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     CancelMibChangeNotify2, ConvertInterfaceLuidToIndex, CreateIpForwardEntry2, CreateIpNetEntry2,
@@ -967,43 +968,68 @@ unsafe fn sockaddr_ptr_to_ip(ptr: *const SOCKADDR) -> Option<IpAddr> {
     }
 }
 
-/// Calls `GetAdaptersAddresses` with the standard two-call pattern (first
-/// to learn the required buffer size, then to fill it) and returns the raw
-/// buffer, since `IP_ADAPTER_ADDRESSES_LH` is a variable-length structure
-/// chained via `Next` pointers into the buffer itself.
-///
-/// Skips unicast/anycast/multicast address enumeration via `GAA_FLAG_*`:
-/// this backend only reads DNS servers and suffixes, which shrinks the
-/// buffer considerably on machines with many addresses per adapter.
-fn adapter_addresses() -> Result<Vec<u8>> {
+// IP Helper writes a linked list of native structures into a caller-owned
+// allocation. A Vec<u8> does not guarantee their required alignment.
+type AdapterBuffer = Vec<MaybeUninit<IP_ADAPTER_ADDRESSES_LH>>;
+
+const ADAPTER_INITIAL_BYTES: u32 = 15 * 1024;
+const ADAPTER_MAX_ATTEMPTS: usize = 4;
+
+/// Query into aligned storage, preserving native errors and retrying if
+/// adapter changes make the initial allocation too small. The callback
+/// seam permits deterministic tests without changing real network state.
+fn query_adapter_addresses(
+    mut query: impl FnMut(*mut IP_ADAPTER_ADDRESSES_LH, &mut u32) -> u32,
+) -> Result<AdapterBuffer> {
+    let mut size = ADAPTER_INITIAL_BYTES;
+    for _ in 0..ADAPTER_MAX_ATTEMPTS {
+        let bytes = size as usize;
+        let count = bytes.div_ceil(std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>());
+        let mut buffer = AdapterBuffer::new();
+        buffer.try_reserve_exact(count).map_err(|_| {
+            Error::Platform(PlatformErrorCode::Windows(ERROR_NOT_ENOUGH_MEMORY.0))
+        })?;
+        // Zero the storage without constructing Rust references to the
+        // variable-length native records or interpreting uninitialized bytes.
+        buffer.resize_with(count, MaybeUninit::zeroed);
+        let mut required = size;
+        let status = query(buffer.as_mut_ptr().cast(), &mut required);
+        if status == 0 {
+            if required == 0 {
+                return Ok(AdapterBuffer::new());
+            }
+            if required > size {
+                return Err(Error::InvalidState);
+            }
+            // Do not resize or otherwise move the allocation after success:
+            // native Next and address pointers refer into this same buffer.
+            return Ok(buffer);
+        }
+        if status == ERROR_NO_DATA.0 {
+            return Ok(AdapterBuffer::new());
+        }
+        if status != ERROR_BUFFER_OVERFLOW.0 || required <= size {
+            return Err(Error::Platform(PlatformErrorCode::Windows(status)));
+        }
+        size = required;
+    }
+    Err(Error::Platform(PlatformErrorCode::Windows(
+        ERROR_BUFFER_OVERFLOW.0,
+    )))
+}
+
+/// Reads DNS-related adapter records using the recommended initial 15 KiB
+/// buffer. Skipping address enumeration reduces the required allocation.
+fn adapter_addresses() -> Result<AdapterBuffer> {
     const FAMILY_UNSPEC: u32 = 0;
     let flags = GAA_FLAG_SKIP_UNICAST
         | GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
         | GAA_FLAG_SKIP_FRIENDLY_NAME;
 
-    let mut size: u32 = 0;
-    unsafe {
-        GetAdaptersAddresses(FAMILY_UNSPEC, flags, None, None, &mut size);
-    }
-    if size == 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut buffer = vec![0u8; size as usize];
-    let status = unsafe {
-        GetAdaptersAddresses(
-            FAMILY_UNSPEC,
-            flags,
-            None,
-            Some(buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
-            &mut size,
-        )
-    };
-    if status != 0 {
-        return Err(Error::Platform(PlatformErrorCode::Windows(status)));
-    }
-    Ok(buffer)
+    query_adapter_addresses(|buffer, size| unsafe {
+        GetAdaptersAddresses(FAMILY_UNSPEC, flags, None, Some(buffer), size)
+    })
 }
 
 /// Placeholder identity scheme, same rationale as `synthesize_route_id`: a
@@ -1938,6 +1964,64 @@ mod tests {
     use super::*;
     use net_lattice_ip::{Ipv4Address, Ipv4Network, Ipv4PrefixLength};
     use windows::Win32::NetworkManagement::IpHelper::MibParameterNotification;
+
+    #[test]
+    fn adapter_query_retries_with_aligned_storage() {
+        let mut calls = 0;
+        let buffer = query_adapter_addresses(|ptr, size| {
+            assert_eq!(
+                ptr.align_offset(std::mem::align_of::<IP_ADAPTER_ADDRESSES_LH>()),
+                0,
+            );
+            calls += 1;
+            if calls == 1 {
+                assert_eq!(*size, ADAPTER_INITIAL_BYTES);
+                *size += 4096;
+                ERROR_BUFFER_OVERFLOW.0
+            } else {
+                assert_eq!(*size, ADAPTER_INITIAL_BYTES + 4096);
+                0
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert!(buffer.len() * std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>()
+            >= (ADAPTER_INITIAL_BYTES + 4096) as usize);
+    }
+
+    #[test]
+    fn adapter_query_handles_empty_and_native_failure() {
+        let empty = query_adapter_addresses(|_, _| ERROR_NO_DATA.0).unwrap();
+        assert!(empty.is_empty());
+        let error = query_adapter_addresses(|_, _| ERROR_ACCESS_DENIED.0);
+        assert!(matches!(
+            error,
+            Err(Error::Platform(PlatformErrorCode::Windows(code)))
+                if code == ERROR_ACCESS_DENIED.0
+        ));
+    }
+
+    #[test]
+    fn adapter_query_bounds_overflow_retries() {
+        let mut calls = 0;
+        let result = query_adapter_addresses(|_, size| {
+            calls += 1;
+            *size += 4096;
+            ERROR_BUFFER_OVERFLOW.0
+        });
+        assert_eq!(calls, ADAPTER_MAX_ATTEMPTS);
+        assert!(matches!(
+            result,
+            Err(Error::Platform(PlatformErrorCode::Windows(code)))
+                if code == ERROR_BUFFER_OVERFLOW.0
+        ));
+        let stalled = query_adapter_addresses(|_, _| ERROR_BUFFER_OVERFLOW.0);
+        assert!(matches!(
+            stalled,
+            Err(Error::Platform(PlatformErrorCode::Windows(code)))
+                if code == ERROR_BUFFER_OVERFLOW.0
+        ));
+    }
 
     #[test]
     fn mib_table_rejects_null_success_pointer() {
