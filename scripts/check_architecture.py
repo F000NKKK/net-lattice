@@ -73,6 +73,40 @@ def selector_edges(name, os):
     return set()
 
 
+# Review new public feature names and their edges together. Empty default
+# is equivalent to absent default; no default feature may activate async.
+def feature_policy(name):
+    result = {
+        os: selector_edges(name, os)
+        for os in BACKENDS.values()
+        if selector_edges(name, os)
+    }
+    if name == PLATFORM:
+        result["async"] = {f"dep:{RUNTIME}"}
+    elif name == FACADE:
+        result["async"] = {
+            f"dep:{RUNTIME}", f"dep:{ASYNC}", f"{PLATFORM}/async",
+            *(f"{backend}/async" for backend in BACKENDS),
+        }
+    elif name in BACKENDS:
+        result["async"] = {f"{PLATFORM}/async"}
+        if BACKENDS[name] != "windows":
+            result["async"].add(f"dep:{RUNTIME}")
+    return result
+
+
+def requested_features(name, dep):
+    # Only Net/Async contract edges are covered here, not third-party
+    # library configuration or transitive resolved feature unification.
+    if name == ASYNC and dep["name"] == PLATFORM:
+        return {"async"}
+    if dep["name"] == RUNTIME and dep["target"] is not None:
+        return {
+            os for os in BACKENDS.values() if dep["target"] == target(os)
+        }
+    return set()
+
+
 def violations(metadata):
     members = set(metadata["workspace_members"])
     packages = [p for p in metadata["packages"] if p["id"] in members]
@@ -98,13 +132,26 @@ def violations(metadata):
                 actual = dep.get("path")
                 if actual is None or Path(actual).resolve() != expected.resolve():
                     errors.append(f"{name}: {dep['name']} must refer to its workspace member")
-        for os in BACKENDS.values():
-            expected = selector_edges(name, os)
-            actual = set(package["features"].get(os, []))
+            if dep["name"] in POLICY or dep["name"] == RUNTIME:
+                expected = requested_features(name, dep)
+                actual = set(dep["features"])
+                if actual != expected:
+                    errors.append(
+                        f"{name}: {dep['name']} dependency features must be "
+                        f"{sorted(expected)!r}, found {sorted(actual)!r}"
+                    )
+        expected_features = feature_policy(name)
+        actual_features = {key: set(value) for key, value in package["features"].items()}
+        if not actual_features.get("default"):
+            actual_features.pop("default", None)
+        for feature in sorted(expected_features.keys() | actual_features.keys()):
+            expected = expected_features.get(feature)
+            actual = actual_features.get(feature)
             if actual != expected:
                 errors.append(
-                    f"{name}: {os} selector must forward {sorted(expected)!r}, "
-                    f"found {sorted(actual)!r}"
+                    f"{name}: feature {feature!r} declaration must be "
+                    f"{sorted(expected) if expected is not None else 'absent'}, "
+                    f"found {sorted(actual) if actual is not None else 'absent'}"
                 )
     return errors
 
@@ -117,10 +164,11 @@ def fixture():
             "manifest_path": str(ROOT / "crates" / name / "Cargo.toml"),
             "dependencies": [
                 {"name": dep, "target": cfg, "optional": opt, "kind": None,
+                 "features": sorted(requested_features(name, {"name": dep, "target": cfg})),
                  "path": str(ROOT / "crates" / dep) if dep in POLICY else None}
                 for dep, cfg, opt in sorted(edges, key=repr)
             ],
-            "features": {os: sorted(selector_edges(name, os)) for os in BACKENDS.values()},
+            "features": {key: sorted(value) for key, value in feature_policy(name).items()},
         })
     return {"workspace_members": list(POLICY), "packages": packages}
 
@@ -138,7 +186,7 @@ class BoundaryTests(unittest.TestCase):
     def test_optional_renamed_reverse_edge(self):
         self.package(PLATFORM)["dependencies"].append({
             "name": MODEL, "rename": "hidden", "target": None,
-            "optional": True, "kind": None,
+            "optional": True, "kind": None, "features": [],
             "path": str(ROOT / "crates" / MODEL),
         })
         self.assertTrue(any("forbidden" in e for e in violations(self.data)))
@@ -157,7 +205,34 @@ class BoundaryTests(unittest.TestCase):
 
     def test_selector_activates_optional_dependency(self):
         self.package(PLATFORM)["features"]["linux"] = [f"{RUNTIME}/linux"]
-        self.assertTrue(any("selector" in e for e in violations(self.data)))
+        self.assertTrue(any("feature 'linux'" in e for e in violations(self.data)))
+
+    def test_empty_default_allowed(self):
+        self.package(FACADE)["features"]["default"] = []
+        self.assertEqual(violations(self.data), [])
+
+    def test_default_async_rejected(self):
+        self.package(FACADE)["features"]["default"] = ["async"]
+        self.assertTrue(any("feature 'default'" in e for e in violations(self.data)))
+
+    def test_new_feature_alias_requires_review(self):
+        self.package(FACADE)["features"]["native"] = ["async"]
+        self.assertTrue(any("feature 'native'" in e for e in violations(self.data)))
+
+    def test_missing_async_forwarding(self):
+        self.package(FACADE)["features"]["async"].remove(f"{PLATFORM}/async")
+        self.assertTrue(any("feature 'async'" in e for e in violations(self.data)))
+
+    def test_dependency_enables_async_unconditionally(self):
+        dep = next(d for d in self.package(FACADE)["dependencies"] if d["name"] == PLATFORM)
+        dep["features"] = ["async"]
+        self.assertTrue(any("dependency features" in e for e in violations(self.data)))
+
+    def test_wrong_native_runtime_feature(self):
+        dep = next(d for d in self.package("net-lattice-backend-linux")["dependencies"]
+                   if d["name"] == RUNTIME)
+        dep["features"] = ["macos"]
+        self.assertTrue(any("dependency features" in e for e in violations(self.data)))
 
     def test_external_shadow_of_internal_package(self):
         dep = next(d for d in self.package(MODEL)["dependencies"] if d["name"] == CORE)
