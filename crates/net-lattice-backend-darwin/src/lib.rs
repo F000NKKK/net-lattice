@@ -411,50 +411,65 @@ fn dump_routing_table() -> Result<Vec<u8>> {
         0,
     ];
 
-    // `NET_RT_DUMP` is a live snapshot. Between its size query and the
-    // second call the table may grow (especially while another watcher/test
-    // adds a route), in which case Darwin reports ENOMEM. Re-query rather
-    // than surfacing a spurious failure to `routes()` callers.
-    for _ in 0..4 {
-        let mut needed = 0usize;
-        let status = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                std::ptr::null_mut(),
-                &mut needed,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if status != 0 {
-            return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
-        }
-        if needed == 0 {
-            return Ok(Vec::new());
-        }
+    dump_route_snapshot(&mut mib)
+}
 
-        let mut buf = vec![0u8; needed];
+/// Fetches a live PF_ROUTE snapshot into one owned byte buffer. Both
+/// route and neighbor queries use this path; the kernel writes directly
+/// into the allocation, which is returned without a second copy.
+fn dump_route_snapshot(mib: &mut [libc::c_int]) -> Result<Vec<u8>> {
+    query_route_snapshot(|buffer, size| {
         let status = unsafe {
             libc::sysctl(
                 mib.as_mut_ptr(),
                 mib.len() as libc::c_uint,
-                buf.as_mut_ptr().cast(),
-                &mut needed,
+                buffer,
+                size,
                 std::ptr::null_mut(),
                 0,
             )
         };
         if status == 0 {
-            buf.truncate(needed);
-            return Ok(buf);
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
         }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::ENOMEM) {
-            return Err(Error::Platform(io_error_code(&err)));
+    })
+}
+
+const SNAPSHOT_MAX_ATTEMPTS: usize = 4;
+
+fn query_route_snapshot(
+    mut query: impl FnMut(*mut libc::c_void, &mut usize) -> io::Result<()>,
+) -> Result<Vec<u8>> {
+    let mut buffer = Vec::<u8>::new();
+    for _ in 0..SNAPSHOT_MAX_ATTEMPTS {
+        let mut needed = 0usize;
+        query(std::ptr::null_mut(), &mut needed)
+            .map_err(|error| Error::Platform(io_error_code(&error)))?;
+        if needed == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Reuse the allocation across retries. The bytes are initialized
+        // before passing them to the kernel; no temporary copy is needed.
+        buffer.clear();
+        buffer.try_reserve(needed).map_err(|_| {
+            Error::Platform(PlatformErrorCode::Darwin(libc::ENOMEM))
+        })?;
+        buffer.resize(needed, 0);
+        match query(buffer.as_mut_ptr().cast(), &mut needed) {
+            Ok(()) => {
+                if needed > buffer.len() {
+                    return Err(Error::InvalidState);
+                }
+                buffer.truncate(needed);
+                return Ok(buffer);
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ENOMEM) => {}
+            Err(error) => return Err(Error::Platform(io_error_code(&error))),
         }
     }
-
     Err(Error::Platform(PlatformErrorCode::Darwin(libc::ENOMEM)))
 }
 
@@ -1524,40 +1539,7 @@ fn dump_neighbor_table(family: libc::c_int) -> Result<Vec<u8>> {
         libc::RTF_LLINFO,
     ];
 
-    let mut needed: usize = 0;
-    unsafe {
-        if libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            std::ptr::null_mut(),
-            &mut needed,
-            std::ptr::null_mut(),
-            0,
-        ) != 0
-        {
-            return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
-        }
-    }
-    if needed == 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut buf = vec![0u8; needed];
-    unsafe {
-        if libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            buf.as_mut_ptr().cast(),
-            &mut needed,
-            std::ptr::null_mut(),
-            0,
-        ) != 0
-        {
-            return Err(Error::Platform(io_error_code(&io::Error::last_os_error())));
-        }
-    }
-    buf.truncate(needed);
-    Ok(buf)
+    dump_route_snapshot(&mut mib)
 }
 
 impl NeighborProvider for DarwinBackend {
@@ -2539,6 +2521,63 @@ impl DnsMutator for DarwinBackend {
 mod tests {
     use super::*;
     use net_lattice_ip::{Ipv4Address, Ipv4Network, Ipv4PrefixLength};
+
+    #[test]
+    fn snapshot_retries_growth_and_returns_kernel_bytes() {
+        let mut calls = 0;
+        let result = query_route_snapshot(|ptr, size| {
+            calls += 1;
+            match calls {
+                1 => {
+                    assert!(ptr.is_null());
+                    *size = 4;
+                }
+                2 => return Err(io::Error::from_raw_os_error(libc::ENOMEM)),
+                3 => {
+                    assert!(ptr.is_null());
+                    *size = 8;
+                }
+                4 => {
+                    assert!(!ptr.is_null());
+                    assert_eq!(*size, 8);
+                    unsafe { ptr.cast::<u8>().write(42) };
+                    *size = 1;
+                }
+                _ => panic!("unexpected query"),
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 4);
+        assert_eq!(result, [42]);
+    }
+
+    #[test]
+    fn snapshot_propagates_native_errors_and_bounds_retries() {
+        let denied = query_route_snapshot(|_, _| {
+            Err(io::Error::from_raw_os_error(libc::EACCES))
+        });
+        assert!(matches!(
+            denied,
+            Err(Error::Platform(PlatformErrorCode::Darwin(code))) if code == libc::EACCES
+        ));
+
+        let mut fills = 0;
+        let unstable = query_route_snapshot(|ptr, size| {
+            if ptr.is_null() {
+                *size = 8;
+                Ok(())
+            } else {
+                fills += 1;
+                Err(io::Error::from_raw_os_error(libc::ENOMEM))
+            }
+        });
+        assert_eq!(fills, SNAPSHOT_MAX_ATTEMPTS);
+        assert!(matches!(
+            unstable,
+            Err(Error::Platform(PlatformErrorCode::Darwin(code))) if code == libc::ENOMEM
+        ));
+    }
 
     #[test]
     fn native_interface_list_borrows_records_without_copying() {
