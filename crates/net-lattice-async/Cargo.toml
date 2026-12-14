@@ -12,6 +12,11 @@ keywords.workspace = true
 description = "Executor-independent futures Stream adapter for Net Lattice event watchers."
 readme = "README.md"
 
+[features]
+linux = ["async-lattice/linux", "net-lattice-platform/linux"]
+windows = ["async-lattice/windows", "net-lattice-platform/windows"]
+macos = ["async-lattice/macos", "net-lattice-platform/macos"]
+
 [dependencies]
 async-lattice = { workspace = true }
 net-lattice-core = { workspace = true }

@@ -13,6 +13,9 @@ description = "A modern, cross-platform Rust library for configuring and inspect
 readme = "README.md"
 
 [features]
+linux = ["net-lattice-platform/linux", "net-lattice-async?/linux"]
+windows = ["net-lattice-platform/windows", "net-lattice-async?/windows"]
+macos = ["net-lattice-platform/macos", "net-lattice-async?/macos"]
 async = ["dep:net-lattice-async", "net-lattice-platform/async", "net-lattice-backend-linux/async", "net-lattice-backend-windows/async", "net-lattice-backend-darwin/async"]
 
 [dependencies]
