@@ -1269,7 +1269,11 @@ mod tests {
         assert_eq!(sync.try_recv().unwrap(), None);
         let mut asynchronous = backend.watch_async(EventFilter::none()).unwrap();
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(std::pin::Pin::new(&mut asynchronous).poll_recv(&mut cx).is_pending());
+        assert!(
+            std::pin::Pin::new(&mut asynchronous)
+                .poll_recv(&mut cx)
+                .is_pending()
+        );
         assert_eq!(runtime.task_count(), 0);
     }
 
