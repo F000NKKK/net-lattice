@@ -123,7 +123,9 @@ python3 scripts/check_architecture.py --self-test
 python3 scripts/check_architecture.py
 ```
 
-CI runs these checks alongside the existing resolved runtime graph checks.
+CI runs these checks in an independent architecture job, so formatting or native
+coverage failures cannot suppress the declaration-level result. Existing resolved
+runtime graph checks remain in the platform coverage jobs.
 Fixture tests exercise permitted and rejected declarations. This check is
 not a transitive dependency audit, a Rust source/unsafe audit, or a full
 feature-resolution test; dev dependencies are intentionally outside this
