@@ -454,9 +454,9 @@ fn query_route_snapshot(
         // Reuse the allocation across retries. The bytes are initialized
         // before passing them to the kernel; no temporary copy is needed.
         buffer.clear();
-        buffer.try_reserve(needed).map_err(|_| {
-            Error::Platform(PlatformErrorCode::Darwin(libc::ENOMEM))
-        })?;
+        buffer
+            .try_reserve(needed)
+            .map_err(|_| Error::Platform(PlatformErrorCode::Darwin(libc::ENOMEM)))?;
         buffer.resize(needed, 0);
         match query(buffer.as_mut_ptr().cast(), &mut needed) {
             Ok(()) => {
@@ -1937,7 +1937,11 @@ impl NeighborMutator for DarwinBackend {
             &gateway,
             RTM_SEQ_NEIGHBOR_DELETE,
         );
-        send_route_request(self.fd.as_raw_fd(), &delete_message, RTM_SEQ_NEIGHBOR_DELETE)
+        send_route_request(
+            self.fd.as_raw_fd(),
+            &delete_message,
+            RTM_SEQ_NEIGHBOR_DELETE,
+        )
     }
 }
 
@@ -2254,9 +2258,7 @@ fn handle_route_datagram(
         }
         Ok(Some(n)) => deliver_route_events(buffer, n, filter, sink),
         Ok(None) => sink.send(Event::resync_all()),
-        Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-            sink.send(Event::resync_all())
-        }
+        Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => sink.send(Event::resync_all()),
         Err(error) => {
             sink.error(Error::Platform(io_error_code(&error)));
             false
@@ -2554,9 +2556,7 @@ mod tests {
 
     #[test]
     fn snapshot_propagates_native_errors_and_bounds_retries() {
-        let denied = query_route_snapshot(|_, _| {
-            Err(io::Error::from_raw_os_error(libc::EACCES))
-        });
+        let denied = query_route_snapshot(|_, _| Err(io::Error::from_raw_os_error(libc::EACCES)));
         assert!(matches!(
             denied,
             Err(Error::Platform(PlatformErrorCode::Darwin(code))) if code == libc::EACCES
