@@ -24,7 +24,7 @@ link-lattice-backend-windows = { git = "https://github.com/F000NKKK/link-lattice
 # Canonical link-layer model shared by Net and Tunnel Lattice.
 link-lattice-model = { git = "https://github.com/F000NKKK/link-lattice", rev = "b5cffa7b06b389b85d15ca76bc4504a293e4b24e", version = "0.1.0" }
 # Temporary exact revision until the shared channel API is published.
-async-lattice = { git = "https://github.com/F000NKKK/async-lattice", rev = "622e66f6cd1ae957a2ad5fba9d0c50a7dac15315", version = "0.1.0" }
+async-lattice = { version = "=0.2.0" }
 net-lattice-core = { path = "crates/net-lattice-core", version = "2.0.0" }
 net-lattice-ip = { path = "crates/net-lattice-ip", version = "2.0.0" }
 
