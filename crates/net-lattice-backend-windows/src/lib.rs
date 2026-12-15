@@ -357,7 +357,9 @@ fn route_matches_removal(existing: &Route, requested: &RouteConfig) -> bool {
     existing.destination == requested.destination
         && existing.interface_index == requested.interface_index
         && existing.gateway == gateway
-        && requested.metric.is_none_or(|metric| existing.metric == Some(metric))
+        && requested
+            .metric
+            .is_none_or(|metric| existing.metric == Some(metric))
 }
 
 impl RouteProvider for WindowsBackend {
@@ -986,9 +988,9 @@ fn query_adapter_addresses(
         let bytes = size as usize;
         let count = bytes.div_ceil(std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>());
         let mut buffer = AdapterBuffer::new();
-        buffer.try_reserve_exact(count).map_err(|_| {
-            Error::Platform(PlatformErrorCode::Windows(ERROR_NOT_ENOUGH_MEMORY.0))
-        })?;
+        buffer
+            .try_reserve_exact(count)
+            .map_err(|_| Error::Platform(PlatformErrorCode::Windows(ERROR_NOT_ENOUGH_MEMORY.0)))?;
         // Zero the storage without constructing Rust references to the
         // variable-length native records or interpreting uninitialized bytes.
         buffer.resize_with(count, MaybeUninit::zeroed);
@@ -1985,8 +1987,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls, 2);
-        assert!(buffer.len() * std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>()
-            >= (ADAPTER_INITIAL_BYTES + 4096) as usize);
+        assert!(
+            buffer.len() * std::mem::size_of::<IP_ADAPTER_ADDRESSES_LH>()
+                >= (ADAPTER_INITIAL_BYTES + 4096) as usize
+        );
     }
 
     #[test]
@@ -2486,8 +2490,14 @@ mod tests {
         assert!(route_matches_removal(&observed, &request));
         assert!(route_matches_removal(&observed, &request.with_metric(42)));
         assert!(!route_matches_removal(&observed, &request.with_metric(43)));
-        assert!(!route_matches_removal(&observed, &request.with_gateway(other_gateway)));
-        assert!(!route_matches_removal(&observed, &request.with_interface_index(8)));
+        assert!(!route_matches_removal(
+            &observed,
+            &request.with_gateway(other_gateway)
+        ));
+        assert!(!route_matches_removal(
+            &observed,
+            &request.with_interface_index(8)
+        ));
         assert!(!route_matches_removal(
             &observed,
             &RouteConfig::new(destination).with_interface_index(7),
