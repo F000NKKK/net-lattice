@@ -652,18 +652,6 @@ impl NeighborProvider for LinuxBackend {
 /// family/ifindex/`NDA_DST` and does not require `NDA_LLADDR`, so this
 /// deliberately omits the link-layer address attribute that
 /// `NeighbourHandle::add` sets.
-/// Guards `remove_static_neighbor` against deleting a present but
-/// dynamically learned (non-permanent) ARP/NDP cache entry: this is the
-/// safety property ADR-0001 exists for. Only a currently `Permanent` entry
-/// may proceed to `RTM_DELNEIGH`.
-fn ensure_removable_static_neighbor_state(state: NeighborState) -> Result<()> {
-    if state == NeighborState::Permanent {
-        Ok(())
-    } else {
-        Err(Error::InvalidState)
-    }
-}
-
 fn static_neighbor_del_message(interface_index: u32, destination: IpAddr) -> NeighbourMessage {
     let mut message = NeighbourMessage::default();
     message.header.family = match destination {
@@ -735,7 +723,7 @@ impl NeighborMutator for LinuxBackend {
     /// The check and deletion are separate kernel operations, so another
     /// actor can replace the entry between them. A missing target
     /// returns [`Error::NotFound`]; a present but non-permanent target
-    /// returns [`Error::InvalidState`].
+    /// returns [`Error::NeighborNotPermanent`].
     fn remove_static_neighbor(&self, neighbor: Self::StaticNeighbor) -> Result<()> {
         let interface_index =
             u32::try_from(neighbor.interface_id.value()).map_err(|_| Error::NotFound)?;
@@ -748,7 +736,7 @@ impl NeighborMutator for LinuxBackend {
             })
             .ok_or(Error::NotFound)?;
 
-        ensure_removable_static_neighbor_state(observed.state)?;
+        observed.state.require_permanent()?;
 
         let destination = ip_address_to_std(neighbor.address);
         let message = static_neighbor_del_message(interface_index, destination);
@@ -1604,7 +1592,7 @@ mod tests {
 
     #[test]
     fn ensure_removable_static_neighbor_state_rejects_non_permanent_entries() {
-        assert!(ensure_removable_static_neighbor_state(NeighborState::Permanent).is_ok());
+        assert!(NeighborState::Permanent.require_permanent().is_ok());
         for dynamic_state in [
             NeighborState::Incomplete,
             NeighborState::Reachable,
@@ -1615,8 +1603,8 @@ mod tests {
             NeighborState::Unknown,
         ] {
             assert!(matches!(
-                ensure_removable_static_neighbor_state(dynamic_state),
-                Err(Error::InvalidState)
+                dynamic_state.require_permanent(),
+                Err(Error::NeighborNotPermanent)
             ));
         }
     }

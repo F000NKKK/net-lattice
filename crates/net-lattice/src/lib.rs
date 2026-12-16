@@ -629,7 +629,7 @@ impl<B: LatticeBackend> Lattice<B> {
     /// Removes a static ARP/NDP entry. Requires
     /// [`Capability::NEIGHBOR_MUTATION`]; the backend refuses to remove a
     /// present but non-`Permanent` (dynamically learned) entry with
-    /// [`Error::InvalidState`]. Prefer [`Self::execute_plan`] with
+    /// [`Error::NeighborNotPermanent`]. Prefer [`Self::execute_plan`] with
     /// [`Mutation::RemoveStaticNeighbor`] for capability/precondition checks
     /// and compensation support.
     /// The state check and native deletion are separate operations; concurrent
@@ -1834,7 +1834,7 @@ mod tests {
 
         fn remove_static_neighbor(&self, _neighbor: Self::StaticNeighbor) -> Result<()> {
             if self.fail_mutations {
-                Err(Error::InvalidState)
+                Err(Error::NeighborNotPermanent)
             } else {
                 Ok(())
             }
@@ -2755,7 +2755,7 @@ mod tests {
             report.outcome(0),
             Some(MutationOutcome::Failed {
                 may_have_applied: false,
-                ..
+                error: Error::NeighborNotPermanent,
             })
         ));
     }

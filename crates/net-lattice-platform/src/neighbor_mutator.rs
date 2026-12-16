@@ -11,7 +11,9 @@ use net_lattice_core::Result;
 ///
 /// `remove_static_neighbor` must reject a target that is not presently a
 /// permanent (static) entry rather than silently deleting dynamically
-/// learned ARP/NDP state; see ADR-0001 for the full rationale.
+/// learned ARP/NDP state. Return [`net_lattice_core::Error::NeighborNotPermanent`]
+/// for an observed target that cannot be confirmed permanent, before sending
+/// a native delete. See ADR-0001 for the full rationale.
 pub trait NeighborMutator {
     /// Caller-authored intent for the static neighbor entry.
     type StaticNeighbor;

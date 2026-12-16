@@ -1817,20 +1817,6 @@ fn static_neighbor_delete_request(
     buf
 }
 
-/// Guards `remove_static_neighbor` against deleting a present but
-/// dynamically learned (non-permanent) ARP/NDP cache entry: this is the
-/// safety property ADR-0001 exists for. Only a currently `Permanent` entry
-/// may proceed to the native `RTM_GET`/`RTM_DELETE` sequence. Ported 1:1 from
-/// `net-lattice-backend-linux`'s and `net-lattice-backend-windows`'s
-/// identically-named guard.
-fn ensure_removable_static_neighbor_state(state: NeighborState) -> Result<()> {
-    if state == NeighborState::Permanent {
-        Ok(())
-    } else {
-        Err(Error::InvalidState)
-    }
-}
-
 /// `NeighborMutator` over `PF_ROUTE`, implementing ADR-0001's static-neighbor
 /// contract for macOS.
 ///
@@ -1887,12 +1873,12 @@ impl NeighborMutator for DarwinBackend {
     /// Deletes a static entry, but only after confirming through
     /// [`NeighborProvider::neighbors`] that a matching `(interface_id,
     /// address)` entry currently exists and is `NeighborState::Permanent`
-    /// (`ensure_removable_static_neighbor_state`) — the safety property
+    /// — the safety property
     /// ADR-0001 exists for: an entry observed as dynamically learned is
     /// refused. The check and deletion are separate kernel operations, so
     /// another actor can replace the entry between them. A missing target
     /// returns [`Error::NotFound`]; a present but non-permanent target
-    /// returns [`Error::InvalidState`].
+    /// returns [`Error::NeighborNotPermanent`].
     ///
     /// Deletion itself is the real, live version of Apple's own
     /// `arp.c`/`ndp.c` two-message `delete()` sequence (see
@@ -1921,7 +1907,7 @@ impl NeighborMutator for DarwinBackend {
             })
             .ok_or(Error::NotFound)?;
 
-        ensure_removable_static_neighbor_state(observed.state)?;
+        observed.state.require_permanent()?;
 
         let destination = ip_address_to_std(neighbor.address);
 
@@ -3454,15 +3440,15 @@ mod tests {
 
     #[test]
     fn ensure_removable_static_neighbor_state_rejects_non_permanent_entries() {
-        assert!(ensure_removable_static_neighbor_state(NeighborState::Permanent).is_ok());
+        assert!(NeighborState::Permanent.require_permanent().is_ok());
         for dynamic_state in [
             NeighborState::Reachable,
             NeighborState::Incomplete,
             NeighborState::Failed,
         ] {
             assert!(matches!(
-                ensure_removable_static_neighbor_state(dynamic_state),
-                Err(Error::InvalidState)
+                dynamic_state.require_permanent(),
+                Err(Error::NeighborNotPermanent)
             ));
         }
     }

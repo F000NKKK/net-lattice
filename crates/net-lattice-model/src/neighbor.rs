@@ -1,4 +1,4 @@
-use net_lattice_core::Id;
+use net_lattice_core::{Error, Id, Result};
 
 use crate::IpAddress;
 use crate::mac::MacAddress;
@@ -33,6 +33,19 @@ pub enum NeighborState {
     Permanent,
     /// The platform does not expose a separate reachability state.
     Unknown,
+}
+
+impl NeighborState {
+    /// Guards a static-neighbor removal against touching dynamic or
+    /// unclassified cache entries. Run on the state just observed before
+    /// submitting the OS operation; a concurrent replacement is still possible.
+    pub fn require_permanent(self) -> Result<()> {
+        if self == Self::Permanent {
+            Ok(())
+        } else {
+            Err(Error::NeighborNotPermanent)
+        }
+    }
 }
 
 /// A single entry in the system's neighbor table (ARP for IPv4, NDP for
@@ -213,5 +226,24 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.interface_id, b.interface_id);
         assert_eq!(a.address, b.address);
+    }
+
+    #[test]
+    fn only_observed_permanent_neighbors_are_eligible_for_static_removal() {
+        assert!(NeighborState::Permanent.require_permanent().is_ok());
+        for state in [
+            NeighborState::Incomplete,
+            NeighborState::Reachable,
+            NeighborState::Stale,
+            NeighborState::Delay,
+            NeighborState::Probe,
+            NeighborState::Failed,
+            NeighborState::Unknown,
+        ] {
+            assert!(
+                matches!(state.require_permanent(), Err(Error::NeighborNotPermanent)),
+                "{state:?}"
+            );
+        }
     }
 }

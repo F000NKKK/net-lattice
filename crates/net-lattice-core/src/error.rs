@@ -18,6 +18,9 @@ pub enum Error {
     /// The operation has no meaning on this backend at all, as opposed to
     /// a `Capability` being merely absent at runtime.
     Unsupported,
+    /// Static-neighbor removal refused because the observed entry was not
+    /// permanent or its state could not be established. No delete was sent.
+    NeighborNotPermanent,
     /// The operation is not valid given the object's current state.
     InvalidState,
     /// An event channel's producer (the backend's background watcher) has
@@ -94,6 +97,7 @@ impl fmt::Display for Error {
             Error::AlreadyExists => write!(f, "already exists"),
             Error::Unsupported => write!(f, "unsupported operation"),
             Error::InvalidState => write!(f, "invalid state"),
+            Error::NeighborNotPermanent => write!(f, "neighbor was not observed as permanent"),
             Error::Disconnected => write!(f, "event channel disconnected"),
             Error::Platform(code) => write!(f, "platform error: {code:?}"),
         }
@@ -114,6 +118,10 @@ mod tests {
             (Error::AlreadyExists, "already exists"),
             (Error::Unsupported, "unsupported operation"),
             (Error::InvalidState, "invalid state"),
+            (
+                Error::NeighborNotPermanent,
+                "neighbor was not observed as permanent",
+            ),
             (Error::Disconnected, "event channel disconnected"),
         ];
         for (error, expected) in cases {

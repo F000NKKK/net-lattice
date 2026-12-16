@@ -1148,20 +1148,6 @@ fn static_neighbor_delete_row(interface_index: u32, address: IpAddr) -> MIB_IPNE
     }
 }
 
-/// Guards `remove_static_neighbor` against deleting a present but
-/// dynamically learned (non-permanent) ARP/NDP cache entry — mirrors
-/// Linux's `ensure_removable_static_neighbor_state`. This is the safety
-/// property ADR-0001 exists for: `DeleteIpNetEntry2`'s own contract does not
-/// distinguish "existing but dynamic" from "existing and static," so only a
-/// currently `Permanent` entry may proceed to the native delete call.
-fn ensure_removable_static_neighbor_state(state: NeighborState) -> Result<()> {
-    if state == NeighborState::Permanent {
-        Ok(())
-    } else {
-        Err(Error::InvalidState)
-    }
-}
-
 /// Maps a `CreateIpNetEntry2`/`DeleteIpNetEntry2` native status to the
 /// shared `Error` model.
 ///
@@ -1247,7 +1233,7 @@ impl NeighborMutator for WindowsBackend {
     /// The check and deletion are separate kernel operations, so another
     /// actor can replace the entry between them. A missing target
     /// returns [`Error::NotFound`]; a present but non-permanent target
-    /// returns [`Error::InvalidState`].
+    /// returns [`Error::NeighborNotPermanent`].
     fn remove_static_neighbor(&self, neighbor: Self::StaticNeighbor) -> Result<()> {
         let interface_index = neighbor.interface_id.value() as u32;
 
@@ -1259,7 +1245,7 @@ impl NeighborMutator for WindowsBackend {
             })
             .ok_or(Error::NotFound)?;
 
-        ensure_removable_static_neighbor_state(observed.state)?;
+        observed.state.require_permanent()?;
 
         let address = ip_address_to_std(neighbor.address);
         let row = static_neighbor_delete_row(interface_index, address);

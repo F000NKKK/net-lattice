@@ -302,7 +302,7 @@ See the `declarative_diff` example for a read-only diff walkthrough and the
   observed state, and a MAC address is required) and returns the resulting
   observed `NeighborEntry`; check `Capability::NEIGHBOR_MUTATION` first.
   Removing a present but non-`Permanent` (dynamically learned) entry is
-  refused with `Error::InvalidState` when observed during the precheck. The
+  refused with `Error::NeighborNotPermanent` when observed during the precheck. The
   precheck and deletion are separate operations, so concurrent replacement
   can change the entry between them.
 - **Static neighbor mutation is not monitoring.** It is a request/response
@@ -582,9 +582,9 @@ later events.
 </details>
 
 <details>
-<summary><b><code>InvalidState</code> when removing a static neighbor</b></summary>
+<summary><b><code>NeighborNotPermanent</code> when removing a static neighbor</b></summary>
 
-The entry exists but is not `Permanent`: it was learned dynamically.
+The entry exists but was not observed as `Permanent`: it may be dynamic or unclassified.
 Net Lattice refuses to evict it as a side effect of a static-removal
 request.
 </details>
