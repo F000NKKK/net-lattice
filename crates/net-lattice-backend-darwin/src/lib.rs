@@ -203,6 +203,7 @@ fn interface_ioctl_error(err: &io::Error) -> Error {
         Some(libc::EPERM) | Some(libc::EACCES) => Error::PermissionDenied,
         Some(libc::ENXIO) | Some(libc::ENODEV) | Some(libc::ENOENT) => Error::NotFound,
         Some(libc::EINVAL) => Error::InvalidState,
+        None if err.kind() == io::ErrorKind::InvalidInput => Error::InvalidState,
         _ => Error::Platform(io_error_code(err)),
     }
 }
@@ -1021,10 +1022,8 @@ fn siocgifmtu() -> libc::c_ulong {
     IOC_INOUT | ((size & IOCPARM_MASK) << 16) | ((b'i' as libc::c_ulong) << 8) | 51
 }
 
-// `<sys/sockio.h>` exposes the complementary write operations as
-// `_IOW('i', 16, struct ifreq)` and `_IOW('i', 52, struct ifreq)`.  They are
-// intentionally calculated from the compiled Darwin `ifreq` layout for the
-// same reason as `SIOCGIFMTU` above: the request encodes its payload size.
+// Keep the flag ioctl layout local until the administrative-state policy
+// can be shared without changing how no-op requests are authorized.
 fn siocgifflags() -> libc::c_ulong {
     let size = mem::size_of::<libc::ifreq>() as libc::c_ulong;
     IOC_INOUT | ((size & IOCPARM_MASK) << 16) | ((b'i' as libc::c_ulong) << 8) | 17
@@ -1033,11 +1032,6 @@ fn siocgifflags() -> libc::c_ulong {
 fn siocsifflags() -> libc::c_ulong {
     let size = mem::size_of::<libc::ifreq>() as libc::c_ulong;
     IOC_IN | ((size & IOCPARM_MASK) << 16) | ((b'i' as libc::c_ulong) << 8) | 16
-}
-
-fn siocsifmtu() -> libc::c_ulong {
-    let size = mem::size_of::<libc::ifreq>() as libc::c_ulong;
-    IOC_IN | ((size & IOCPARM_MASK) << 16) | ((b'i' as libc::c_ulong) << 8) | 52
 }
 
 /// Builds an `ifreq` addressed to the observed Darwin interface name.
@@ -1117,25 +1111,21 @@ impl InterfaceMutator for DarwinBackend {
             .find(|interface| interface.id == config.interface_id())
             .ok_or(Error::NotFound)?;
 
-        let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-        if socket < 0 {
-            return Err(interface_ioctl_error(&io::Error::last_os_error()));
-        }
-
-        let result = submit_interface_config(
+        submit_interface_config(
             &config,
             |mtu| {
-                let mut request = interface_request(&target.name)?;
-                request.ifr_ifru.ifru_mtu =
-                    libc::c_int::try_from(mtu).map_err(|_| Error::InvalidState)?;
-                if unsafe { libc::ioctl(socket, siocsifmtu(), &mut request) } != 0 {
-                    return Err(interface_ioctl_error(&io::Error::last_os_error()));
-                }
-                Ok(())
+                link_lattice_backend_darwin::set_mtu(&target.name, mtu)
+                    .map_err(|error| interface_ioctl_error(&error))
             },
             |admin_state| {
+                let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+                if socket < 0 {
+                    return Err(interface_ioctl_error(&io::Error::last_os_error()));
+                }
+                // SAFETY: socket returned a new, open file descriptor.
+                let socket = unsafe { OwnedFd::from_raw_fd(socket) };
                 let mut request = interface_request(&target.name)?;
-                if unsafe { libc::ioctl(socket, siocgifflags(), &mut request) } != 0 {
+                if unsafe { libc::ioctl(socket.as_raw_fd(), siocgifflags(), &mut request) } != 0 {
                     return Err(interface_ioctl_error(&io::Error::last_os_error()));
                 }
 
@@ -1149,14 +1139,12 @@ impl InterfaceMutator for DarwinBackend {
                     _ => return Err(Error::Unsupported),
                 }
                 request.ifr_ifru.ifru_flags = flags as libc::c_short;
-                if unsafe { libc::ioctl(socket, siocsifflags(), &mut request) } != 0 {
+                if unsafe { libc::ioctl(socket.as_raw_fd(), siocsifflags(), &mut request) } != 0 {
                     return Err(interface_ioctl_error(&io::Error::last_os_error()));
                 }
                 Ok(())
             },
-        );
-        unsafe { libc::close(socket) };
-        result?;
+        )?;
 
         self.interfaces()?
             .into_iter()
@@ -3151,7 +3139,19 @@ mod tests {
         assert_eq!(siocgifflags(), 0xc020_6911);
         assert_eq!(siocsifflags(), 0x8020_6910);
         assert_eq!(siocgifmtu(), 0xc020_6933);
-        assert_eq!(siocsifmtu(), 0x8020_6934);
+    }
+
+    #[test]
+    fn link_mtu_validation_and_native_errors_keep_net_taxonomy() {
+        let local = io::Error::from(io::ErrorKind::InvalidInput);
+        assert!(matches!(interface_ioctl_error(&local), Error::InvalidState));
+        let denied = io::Error::from_raw_os_error(libc::EPERM);
+        assert!(matches!(
+            interface_ioctl_error(&denied),
+            Error::PermissionDenied
+        ));
+        let missing = io::Error::from_raw_os_error(libc::ENXIO);
+        assert!(matches!(interface_ioctl_error(&missing), Error::NotFound));
     }
 
     #[test]

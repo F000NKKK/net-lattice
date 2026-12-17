@@ -396,6 +396,11 @@ can support, using native OS facilities:
 - `net-lattice-backend-darwin` — macOS BSD route sockets and related system
   APIs.
 
+Link Lattice owns the shared MAC model and platform link helpers. The Darwin
+backend delegates MTU writes to Link; Net retains interface lookup, ordering
+of a combined patch, and observation of the resulting state. Bulk MTU reads
+still reuse one socket during interface enumeration.
+
 The `net-lattice-backend-*` naming (rather than bare `net-lattice-linux`, etc.)
 makes each crate's role legible from its name alone when scanning the
 workspace or `cargo search` results, and leaves room for names like
