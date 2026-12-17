@@ -338,21 +338,10 @@ Provider-traits, по одному на возможность, а не один
   `InterfaceAddress` содержит созданный backend'ом ID и атрибуты, сообщённые ОС.
 - `EventProvider` — подписка на уведомления об изменениях, generic
   относительно associated-типа `Event` по той же причине, что и остальные.
-- `AdditionProvider: EventProvider` — обособленный, явно опциональный
-  уровень неродных (non-native) возможностей, о которых сообщает отдельный
-  тип флагов `Addition` (`#[non_exhaustive]` набор в стиле bitflags,
-  структурно параллельный `Capability`, но никогда не сливаемый с ним).
-  Каждый флаг `Capability` описывает полноценный родной механизм, единый
-  для всех backend'ов; `Addition` описывает документированный обходной путь
-  более низкого качества (например, поллинг вместо родной push-подписки),
-  который вызывающий должен запросить явно и который никогда не
-  анонсируется и не активируется по умолчанию. Оба метода
-  `AdditionProvider` — `additions` (по умолчанию: `Addition::empty()`) и
-  `watch_addition` (по умолчанию: `Err(Error::Unsupported)`) — предоставлены
-  по умолчанию, так что backend, которому нечего добавить, реализует этот
-  trait бесплатно. Backend, у которого нет родного механизма для чего-либо,
-  по-прежнему просто не выставляет соответствующий бит `Capability` —
-  `Addition` никогда не расширяет то, что означает `Capability`.
+- `AdditionDiscovery` обнаруживает отдельные дополнения Net через Cap Potentia.
+  По умолчанию набор пуст. `AdditionProvider` связывает обнаружение с
+  `EventProvider` и добавляет явный запуск `watch_addition`. Опрос не
+  подменяет нативный мониторинг.
 
 - `Capability` — отличается от provider-traits, и намеренно не является той
   же осью. Provider-traits (`RouteProvider`, ...) описывают поверхности API,
@@ -910,7 +899,7 @@ Stages 0.15–0.20 построили transactions и declarative apply пове
   `NEIGHBOR_MONITORING`, `ADDRESS_MONITORING`, `NEIGHBOR_MUTATION`,
   `ROUTE_MUTATION`, `FIREWALL_MUTATION` и составной `MONITORING`
   (побитовое объединение четырёх флагов `*_MONITORING`).
-- Trait `CapabilityProvider` и его единственный метод `capabilities`.
+- Трейт `CapabilityProvider` из Cap Potentia; Net-бэкенды задают `Set = Capability`.
 - `EventProvider`, `EventReceiver`, `EventSender` (контракт доставки
   нативных событий изменения).
 - `SnapshotProvider` (сборка состояния всей системы; реализуется blanket-
@@ -1075,7 +1064,7 @@ backend'ами, кроме перечисленных трёх, обнаруже
 (additions).** Нативный флаг `Capability` отображается обычной галочкой (✓)
 в любой матрице, перечисляющей поддержку по backend'ам; `Addition`
 (`net_lattice_platform::Addition`), объявляемый backend'ом через
-`AdditionProvider::additions()`, отображается отдельным предупреждающим
+`AdditionDiscovery::additions()`, отображается отдельным предупреждающим
 маркером (⚠) вместо неё — никогда той же галочкой, что и нативный
 `Capability`, и никогда не сливается в одну ячейку с галочкой. Backend, у
 которого нет ни `Capability`, ни покрывающего его `Addition`, сохраняет

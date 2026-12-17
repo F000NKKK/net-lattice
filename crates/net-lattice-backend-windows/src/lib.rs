@@ -33,9 +33,10 @@ use net_lattice_model::neighbor::{NeighborEntry, NeighborId, NeighborState, Stat
 use net_lattice_model::route::{Route, RouteConfig, RouteId};
 use net_lattice_model::{IpAddress, Network};
 use net_lattice_platform::{
-    Addition, AdditionProvider, AddressMutator, AddressProvider, Capability, CapabilityProvider,
-    DnsMutator, DnsProvider, EventProvider, EventReceiver, EventSender, InterfaceMutator,
-    InterfaceProvider, NeighborMutator, NeighborProvider, RouteMutator, RouteProvider,
+    Addition, AdditionDiscovery, AdditionProvider, AddressMutator, AddressProvider, Capability,
+    CapabilityProvider, DnsMutator, DnsProvider, EventProvider, EventReceiver, EventSender,
+    InterfaceMutator, InterfaceProvider, NeighborMutator, NeighborProvider, RouteMutator,
+    RouteProvider,
 };
 #[cfg(feature = "async")]
 use net_lattice_platform::{AsyncEventProvider, AsyncEventReceiver, AsyncEventSender};
@@ -1640,6 +1641,8 @@ fn register_watch<S: WatchSink>(sender: S, filter: EventFilter) -> Result<Window
 }
 
 impl CapabilityProvider for WindowsBackend {
+    type Set = Capability;
+
     /// `IPV6` unconditionally, same rationale as the other backends: every
     /// provider this backend implements already handles both address
     /// families. IP Helper natively delivers route, interface, and unicast
@@ -1769,11 +1772,15 @@ impl Drop for WindowsAdditionWatch {
 /// already-implemented, unprivileged read. This is the addition-tier
 /// implementation for `Addition::NEIGHBOR_MONITORING_POLLING`, per ADR-0014
 /// (NL-A-16) Decision 5.
-impl AdditionProvider for WindowsBackend {
+impl AdditionDiscovery for WindowsBackend {
+    type Set = Addition;
+
     fn additions(&self) -> Addition {
         Addition::NEIGHBOR_MONITORING_POLLING
     }
+}
 
+impl AdditionProvider for WindowsBackend {
     fn watch_addition(&self, addition: Addition) -> Result<EventReceiver<Self::Event>> {
         if addition != Addition::NEIGHBOR_MONITORING_POLLING {
             return Err(Error::Unsupported);

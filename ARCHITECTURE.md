@@ -336,20 +336,11 @@ force every backend to stub out methods for features it doesn't have:
   a backend-derived ID and any attributes reported by the OS.
 - `EventProvider` — subscribe to change notifications, generic over an
   associated `Event` type for the same reason as the others.
-- `AdditionProvider: EventProvider` — a disjoint, explicitly opt-in tier of
-  non-native capabilities, reported via the separate `Addition` flag type
-  (a `#[non_exhaustive]` bitflags-style set, structurally parallel to
-  `Capability` but never merged into it). Every `Capability` flag describes
-  a first-class native mechanism uniformly across backends; an `Addition`
-  describes a documented, lesser-quality workaround (for example, polling
-  instead of a native push subscription) that a caller must explicitly
-  request and that is never advertised or activated by default. Both of
-  `AdditionProvider`'s methods, `additions` (default: `Addition::empty()`)
-  and `watch_addition` (default: `Err(Error::Unsupported)`), are
-  default-provided, so a backend with nothing to add implements this trait
-  at zero cost. A backend that lacks a native mechanism for something still
-  simply omits the corresponding `Capability` bit — `Addition` never
-  expands what `Capability` means.
+- `AdditionDiscovery` is the Cap Potentia discovery trait for the separate
+  Net `Addition` domain. Its default is an empty set. `AdditionProvider`
+  adds the Net-specific `watch_addition` operation to discovery and
+  `EventProvider`; by default that operation reports unsupported. Polling
+  is explicitly opt-in and does not satisfy a native monitoring requirement.
 
 - `Capability` — distinct from provider traits, and deliberately not the
   same axis. Provider traits (`RouteProvider`, ...) describe API surfaces
@@ -881,7 +872,7 @@ under `net-lattice-core` above) and `RouteReplaceOrder`, which is defined in
   `NEIGHBOR_MONITORING`, `ADDRESS_MONITORING`, `NEIGHBOR_MUTATION`,
   `ROUTE_MUTATION`, `FIREWALL_MUTATION`, and the composite `MONITORING`
   (the bitwise union of the four `*_MONITORING` flags).
-- `CapabilityProvider` trait and its single method `capabilities`.
+- `CapabilityProvider` trait from Cap Potentia, with `Set = Capability` for Net backends.
 - `EventProvider`, `EventReceiver`, `EventSender` (native change-event
   delivery contract).
 - `SnapshotProvider` (whole-system state assembly; blanket-implemented,
@@ -1032,7 +1023,7 @@ without cross-referencing three separate source files' doc comments.
 **Warning-marker convention for opt-in, non-native "additions."** A native
 `Capability` flag is rendered with an ordinary checkmark (✓) in any matrix
 that lists per-backend support; a `net_lattice_platform::Addition` a backend
-reports through `AdditionProvider::additions()` is rendered with a distinct
+reports through `AdditionDiscovery::additions()` is rendered with a distinct
 warning marker (⚠) instead — never the same checkmark a native `Capability`
 gets, and never silently merged into the same cell as a checkmark. A backend
 with neither the `Capability` nor any covering `Addition` keeps the existing

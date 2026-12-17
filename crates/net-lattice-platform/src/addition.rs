@@ -2,7 +2,9 @@ use net_lattice_core::{Error, Result};
 
 use crate::event_provider::{EventProvider, EventReceiver};
 
-bitflags::bitflags! {
+pub use cap_potentia_core::AdditionProvider as AdditionDiscovery;
+
+cap_potentia_core::additions! {
     /// Optional, explicitly opt-in capabilities implemented through a
     /// non-native or lesser-quality mechanism (for example, polling instead
     /// of a native push subscription).
@@ -16,9 +18,7 @@ bitflags::bitflags! {
     /// what `Capability` means, it is an orthogonal opt-in surface for
     /// callers who have read the quality-tier caveat and still want the
     /// workaround.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    #[non_exhaustive]
-    pub struct Addition: u64 {
+    pub Addition: u64 {
         /// Windows-only: synthesizes neighbor-table change events via
         /// periodic polling of `NeighborProvider::neighbors` instead of a
         /// native push subscription (Windows has no native
@@ -43,37 +43,19 @@ bitflags::bitflags! {
         ///   `watch_addition` call requesting this addition, torn down when
         ///   the returned [`crate::EventReceiver`] is dropped — bounded and
         ///   caller-controlled, never started unless requested.
-        const NEIGHBOR_MONITORING_POLLING = 1 << 0;
+        NEIGHBOR_MONITORING_POLLING = 1 << 0,
     }
 }
 
-/// Reports which [`Addition`]s a backend can provide if a caller explicitly
-/// opts in via an addition-aware watch entry point.
-///
-/// Every backend implements this at zero cost when it has nothing to offer:
-/// the default [`Self::additions`] returns [`Addition::empty()`], so
-/// implementing this trait requires no code change for a backend with no
-/// additions (mirrors `RouteMutator::supports_route_metric`'s
-/// default-provided-method precedent).
-///
-/// `AdditionProvider: EventProvider` because an addition's whole purpose is
-/// to synthesize the same `Event`/`EventFilter` shape a native watch would —
-/// reusing [`EventProvider::Event`] keeps addition-sourced events
-/// indistinguishable in shape from native ones once merged into the same
-/// stream, just with a documented weaker guarantee tier for the
-/// addition-sourced ones.
-pub trait AdditionProvider: EventProvider {
-    /// Returns the [`Addition`]s this backend can provide. The default
-    /// reports none.
-    fn additions(&self) -> Addition {
-        Addition::empty()
-    }
-
+/// Activates a discovered, explicitly requested addition.
+/// Discovery alone never starts work. The separate Cap Potentia
+/// [`AdditionDiscovery`] contract reports an empty set by default.
+pub trait AdditionProvider: EventProvider + AdditionDiscovery<Set = Addition> {
     /// Starts the requested addition's workaround mechanism and returns an
     /// event receiver delivering its synthesized events.
     ///
     /// Returns [`Error::Unsupported`] by default; a backend overriding
-    /// [`Self::additions`] to report a flag must also override this method
+    /// [`AdditionDiscovery::additions`] to report a flag must also override this method
     /// to handle it.
     fn watch_addition(&self, addition: Addition) -> Result<EventReceiver<Self::Event>> {
         let _ = addition;
@@ -83,7 +65,7 @@ pub trait AdditionProvider: EventProvider {
 
 #[cfg(test)]
 mod tests {
-    use super::{Addition, AdditionProvider};
+    use super::{Addition, AdditionDiscovery, AdditionProvider};
     use crate::event_provider::{EventProvider, EventReceiver};
     use net_lattice_core::Result;
 
@@ -100,6 +82,10 @@ mod tests {
         fn watch_filtered(&self, _filter: Self::EventFilter) -> Result<EventReceiver<Self::Event>> {
             Ok(EventReceiver::bounded().1)
         }
+    }
+
+    impl AdditionDiscovery for NoAdditionsBackend {
+        type Set = Addition;
     }
 
     impl AdditionProvider for NoAdditionsBackend {}

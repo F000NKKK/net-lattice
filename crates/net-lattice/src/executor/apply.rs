@@ -573,9 +573,10 @@ mod tests {
     use net_lattice_model::neighbor::{NeighborEntry, StaticNeighbor};
     use net_lattice_model::route::RouteId;
     use net_lattice_platform::{
-        AdditionProvider, AddressMutator, AddressProvider, CapabilityProvider, DnsMutator,
-        DnsProvider, EventProvider, EventReceiver, InterfaceMutator, InterfaceProvider,
-        NeighborMutator, NeighborProvider, RouteMutator, RouteProvider,
+        Addition, AdditionDiscovery, AdditionProvider, AddressMutator, AddressProvider,
+        CapabilityProvider, DnsMutator, DnsProvider, EventProvider, EventReceiver,
+        InterfaceMutator, InterfaceProvider, NeighborMutator, NeighborProvider, RouteMutator,
+        RouteProvider,
     };
 
     use super::*;
@@ -837,6 +838,8 @@ mod tests {
     }
 
     impl CapabilityProvider for FakeRouteBackend {
+        type Set = crate::Capability;
+
         fn capabilities(&self) -> Capability {
             self.capabilities
         }
@@ -853,6 +856,10 @@ mod tests {
         fn watch_filtered(&self, _filter: Self::EventFilter) -> Result<EventReceiver<Self::Event>> {
             Err(Error::Unsupported)
         }
+    }
+
+    impl AdditionDiscovery for FakeRouteBackend {
+        type Set = Addition;
     }
 
     impl AdditionProvider for FakeRouteBackend {}

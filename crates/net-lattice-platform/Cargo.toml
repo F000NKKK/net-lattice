@@ -9,7 +9,7 @@ homepage.workspace = true
 documentation = "https://docs.rs/net-lattice-platform"
 categories.workspace = true
 keywords.workspace = true
-description = "Generic provider traits and Capability contract between the model and platform backends. Depends only on net-lattice-core — never on net-lattice-model."
+description = "Generic provider traits and Capability contract between the model and platform backends. Uses Cap Potentia and net-lattice-core; independent of net-lattice-model."
 readme = "README.md"
 
 [features]
@@ -21,4 +21,4 @@ async = ["dep:async-lattice"]
 [dependencies]
 async-lattice = { workspace = true, optional = true }
 net-lattice-core = { workspace = true }
-bitflags = { workspace = true }
+cap-potentia-core.workspace = true

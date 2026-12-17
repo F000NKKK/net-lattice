@@ -19,10 +19,10 @@ keywords = ["networking", "netlink", "cross-platform", "systems", "os"]
 # why each crate's version is independent rather than tied to a single
 # workspace-wide number.
 [workspace.dependencies]
-link-lattice-backend-darwin = { git = "https://github.com/F000NKKK/link-lattice", rev = "8ea5d2e02d9586d2444b81e1ee9dc34a9af809a9", version = "0.1.0" }
-link-lattice-backend-windows = { git = "https://github.com/F000NKKK/link-lattice", rev = "8ea5d2e02d9586d2444b81e1ee9dc34a9af809a9", version = "0.1.0" }
+link-lattice-backend-darwin = { git = "https://github.com/F000NKKK/link-lattice", rev = "39db30e1b77124f7de8d09cda9be5b0293eb9c15", version = "0.1.0" }
+link-lattice-backend-windows = { git = "https://github.com/F000NKKK/link-lattice", rev = "39db30e1b77124f7de8d09cda9be5b0293eb9c15", version = "0.1.0" }
 # Canonical link-layer model shared by Net and Tunnel Lattice.
-link-lattice-model = { git = "https://github.com/F000NKKK/link-lattice", rev = "8ea5d2e02d9586d2444b81e1ee9dc34a9af809a9", version = "0.1.0" }
+link-lattice-model = { git = "https://github.com/F000NKKK/link-lattice", rev = "39db30e1b77124f7de8d09cda9be5b0293eb9c15", version = "0.1.0", default-features = false }
 # Canonical published runtime shared across the Lattice stack.
 async-lattice = { version = "=0.3.0" }
 net-lattice-core = { path = "crates/net-lattice-core", version = "2.0.0" }
@@ -37,7 +37,7 @@ net-lattice-backend-darwin = { path = "crates/net-lattice-backend-darwin", versi
 net-lattice-async = { path = "crates/net-lattice-async", version = "2.0.0" }
 net-lattice = { path = "crates/net-lattice", version = "2.0.0" }
 
-bitflags = "2.13.2"
+cap-potentia-core = { version = "=0.1.0", default-features = false }
 futures = "0.3.34"
 
 rtnetlink = { version = "0.24.0", default-features = false }

@@ -33,9 +33,10 @@ use net_lattice_model::neighbor::{NeighborEntry, NeighborId, NeighborState, Stat
 use net_lattice_model::route::{Route, RouteConfig, RouteId};
 use net_lattice_model::{IpAddress, Network};
 use net_lattice_platform::{
-    AdditionProvider, AddressMutator, AddressProvider, Capability, CapabilityProvider, DnsMutator,
-    DnsProvider, EventProvider, EventReceiver, InterfaceMutator, InterfaceProvider,
-    NeighborMutator, NeighborProvider, RouteMutator, RouteProvider, RouteReplaceOrder,
+    Addition, AdditionDiscovery, AdditionProvider, AddressMutator, AddressProvider, Capability,
+    CapabilityProvider, DnsMutator, DnsProvider, EventProvider, EventReceiver, InterfaceMutator,
+    InterfaceProvider, NeighborMutator, NeighborProvider, RouteMutator, RouteProvider,
+    RouteReplaceOrder,
 };
 #[cfg(feature = "async")]
 use net_lattice_platform::{AsyncEventProvider, AsyncEventReceiver};
@@ -2123,6 +2124,8 @@ unsafe fn route_socket_message_to_event(message: *const u8, len: usize) -> Optio
 }
 
 impl CapabilityProvider for DarwinBackend {
+    type Set = Capability;
+
     /// `IPV6` is advertised because every implemented provider handles both
     /// address families. PF_ROUTE supplies all modeled monitoring domains.
     /// Static IPv4 ARP and IPv6 NDP mutation is implemented through PF_ROUTE
@@ -2314,6 +2317,10 @@ impl EventProvider for DarwinBackend {
 
 /// Darwin has native PF_ROUTE neighbor notifications and needs no polling
 /// addition.
+impl AdditionDiscovery for DarwinBackend {
+    type Set = Addition;
+}
+
 impl AdditionProvider for DarwinBackend {}
 
 /// With an injected runtime, PF_ROUTE uses the shared native kqueue reactor.

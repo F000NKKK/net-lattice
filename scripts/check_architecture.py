@@ -37,7 +37,7 @@ POLICY = {
     CORE: set(),
     IP: set(),
     MODEL: {edge(CORE), edge(IP), edge("link-lattice-model")},
-    PLATFORM: {edge(CORE), edge("bitflags"), edge(RUNTIME, optional=True)},
+    PLATFORM: {edge(CORE), edge("cap-potentia-core"), edge(RUNTIME, optional=True)},
     ASYNC: {edge(CORE), edge(PLATFORM), edge(RUNTIME), edge("futures-core")},
     FACADE: {
         edge(CORE), edge(IP), edge(MODEL), edge(PLATFORM),
@@ -127,6 +127,13 @@ def violations(metadata):
             key = (dep["name"], dep["target"], dep["optional"])
             if dep["kind"] not in (None, "normal") or key not in POLICY[name]:
                 errors.append(f"{name}: forbidden {dep['kind'] or 'normal'} edge {key!r}")
+            if dep["name"] == "cap-potentia-core" and (
+                dep.get("source") != "registry+https://github.com/rust-lang/crates.io-index"
+                or dep.get("req") != "=0.1.0"
+                or dep.get("path") is not None
+                or dep.get("uses_default_features") is not False
+            ):
+                errors.append(f"{name}: Cap Potentia must be published crates.io 0.1.0")
             if dep["name"] in by_name:
                 expected = Path(by_name[dep["name"]]["manifest_path"]).parent
                 actual = dep.get("path")
@@ -165,7 +172,11 @@ def fixture():
             "dependencies": [
                 {"name": dep, "target": cfg, "optional": opt, "kind": None,
                  "features": sorted(requested_features(name, {"name": dep, "target": cfg})),
-                 "path": str(ROOT / "crates" / dep) if dep in POLICY else None}
+                 "path": str(ROOT / "crates" / dep) if dep in POLICY else None,
+                 "source": "registry+https://github.com/rust-lang/crates.io-index"
+                 if dep == "cap-potentia-core" else None,
+                 "req": "=0.1.0" if dep == "cap-potentia-core" else None,
+                 "uses_default_features": dep != "cap-potentia-core"}
                 for dep, cfg, opt in sorted(edges, key=repr)
             ],
             "features": {key: sorted(value) for key, value in feature_policy(name).items()},

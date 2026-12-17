@@ -25,6 +25,10 @@
 
 ---
 
+Native capability and addition sets use Cap Potentia Core 0.1.0. Net providers
+declare `type Set = Capability`; optional discovery uses `AdditionDiscovery<Set = Addition>`
+without activating polling. `MONITORING` still requires every event domain.
+
 ## 📖 Overview
 
 **Net Lattice** is a modern, cross-platform Rust library for configuring and
@@ -153,7 +157,7 @@ privileged backend and facade tests as root/Administrator on each of them.
 ### Addition tier
 
 `Addition` is a separate, disjoint flag type from `Capability`: a backend
-reports one through `AdditionProvider::additions()` only when it has no
+reports one through `AdditionDiscovery::additions()` only when it has no
 native mechanism for the underlying feature at all, and requesting it goes
 through `Lattice::watch_with_additions` rather than `watch`/`watch_filtered`.
 An `Addition` is never rendered as an ordinary `Capability` checkmark in
@@ -172,7 +176,7 @@ neighbor table, at a weaker latency/ordering/coalescing/resource-cost tier
 than native event delivery (see [ARCHITECTURE.md](ARCHITECTURE.md)'s
 "Platform Support Matrix and Gaps" and "Event Delivery Guarantees" sections
 for the full guarantee and this convention's rationale). An `additions` bit
-not reported by the connected backend's `AdditionProvider::additions()` is
+not reported by the connected backend's `AdditionDiscovery::additions()` is
 silently not activated rather than an error, matching `Capability`'s own
 "query, don't assume" contract, so a caller may request
 `NEIGHBOR_MONITORING_POLLING` unconditionally and simply receive no

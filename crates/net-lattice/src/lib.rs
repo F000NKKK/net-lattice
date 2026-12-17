@@ -230,9 +230,10 @@ use net_lattice_platform::DnsProvider;
 #[allow(unused_imports)]
 use net_lattice_platform::FirewallProvider;
 use net_lattice_platform::{
-    Addition, AdditionProvider, AddressMutator, AddressProvider, DnsMutator, EventProvider,
-    EventReceiver, EventSender, FirewallMutator, InterfaceMutator, InterfaceProvider,
-    NeighborMutator, NeighborProvider, RouteMutator, RouteProvider, SnapshotProvider,
+    Addition, AdditionProvider, AddressMutator, AddressProvider, DescribedSet, DnsMutator,
+    EventProvider, EventReceiver, EventSender, FirewallMutator, InterfaceMutator,
+    InterfaceProvider, NeighborMutator, NeighborProvider, RouteMutator, RouteProvider,
+    SnapshotProvider,
 };
 pub use net_lattice_platform::{Capability, CapabilityProvider};
 
@@ -358,10 +359,10 @@ pub mod backend {
     pub use crate::LatticeBackend;
     pub use net_lattice_model::snapshot::CurrentState;
     pub use net_lattice_platform::{
-        Addition, AdditionProvider, AddressMutator, AddressProvider, CapabilityProvider,
-        DnsMutator, DnsProvider, EventProvider, EventReceiver, EventSender, FirewallMutator,
-        FirewallProvider, InterfaceMutator, InterfaceProvider, NeighborMutator, NeighborProvider,
-        RouteMutator, RouteProvider, RouteReplaceOrder, SnapshotProvider,
+        Addition, AdditionDiscovery, AdditionProvider, AddressMutator, AddressProvider,
+        CapabilityProvider, DnsMutator, DnsProvider, EventProvider, EventReceiver, EventSender,
+        FirewallMutator, FirewallProvider, InterfaceMutator, InterfaceProvider, NeighborMutator,
+        NeighborProvider, RouteMutator, RouteProvider, RouteReplaceOrder, SnapshotProvider,
     };
     #[cfg(feature = "async")]
     pub use net_lattice_platform::{AsyncEventProvider, AsyncEventReceiver, AsyncEventSender};
@@ -377,9 +378,8 @@ pub mod backend {
 /// literally `net_lattice_model`'s corresponding type fails to satisfy this
 /// trait and cannot be used with [`Lattice`] — a compile error at the point
 /// the backend is wired in, not a runtime surprise. See ARCHITECTURE.md's
-/// `net-lattice` section. `CapabilityProvider` has no associated type to
-/// converge — it reports plain runtime facts about the connected system,
-/// not domain objects — so it's required as-is.
+/// `net-lattice` section. Cap Potentia providers are similarly bound to
+/// the Net native capability domain.
 ///
 /// This bound deliberately does **not** include
 /// [`SnapshotProvider`]: Rust's
@@ -403,7 +403,7 @@ pub trait LatticeBackend:
     + FirewallMutator<FirewallPolicy = FirewallPolicy, FirewallRule = FirewallRule>
     + EventProvider<Event = Event, EventFilter = EventFilter>
     + AdditionProvider
-    + CapabilityProvider
+    + CapabilityProvider<Set = Capability>
 {
 }
 
@@ -422,7 +422,7 @@ impl<B> LatticeBackend for B where
         > + FirewallMutator<FirewallPolicy = FirewallPolicy, FirewallRule = FirewallRule>
         + EventProvider<Event = Event, EventFilter = EventFilter>
         + AdditionProvider
-        + CapabilityProvider
+        + CapabilityProvider<Set = Capability>
 {
 }
 
@@ -1342,7 +1342,7 @@ impl<B: LatticeBackend> Lattice<B> {
     /// relative to native events, no coalescing across a poll interval).
     ///
     /// An `additions` bit not currently reported by
-    /// [`AdditionProvider::additions`] on the connected backend is silently
+    /// [`backend::AdditionDiscovery::additions`] on the connected backend is silently
     /// not activated — its bit is simply absent from the merged stream —
     /// rather than an error, matching [`Capability`]'s own "query, don't
     /// assume" caller contract. `filter` selection follows the same
@@ -1380,7 +1380,7 @@ impl<B: LatticeBackend> Lattice<B> {
             Arc::clone(&stop),
             None,
         ));
-        for bit in reported.iter() {
+        for bit in reported.enabled().map(|flag| flag.value) {
             if let Ok(addition_receiver) = self.backend.watch_addition(bit) {
                 handles.push(spawn_event_fan_in(
                     addition_receiver,
@@ -1511,6 +1511,7 @@ impl Lattice<net_lattice_backend_darwin::DarwinBackend> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use net_lattice_platform::AdditionDiscovery;
 
     /// Serializes ignored native facade tests across all platforms. Their
     /// real native networking operations (Netlink on Linux, IP Helper on
@@ -1536,7 +1537,7 @@ mod tests {
         fail_events: bool,
         fail_mutations: bool,
         fail_dns_read: bool,
-        /// [`Addition`]s this backend reports via [`AdditionProvider::additions`].
+        /// [`Addition`]s this backend reports via [`AdditionDiscovery::additions`].
         /// Defaults to [`Addition::empty()`] for every existing test, matching
         /// a backend with no addition-tier workaround.
         additions: Addition,
@@ -1882,6 +1883,8 @@ mod tests {
     }
 
     impl CapabilityProvider for TestBackend {
+        type Set = Capability;
+
         fn capabilities(&self) -> Capability {
             self.capabilities
         }
@@ -1921,11 +1924,15 @@ mod tests {
         }
     }
 
-    impl AdditionProvider for TestBackend {
+    impl AdditionDiscovery for TestBackend {
+        type Set = Addition;
+
         fn additions(&self) -> Addition {
             self.additions
         }
+    }
 
+    impl AdditionProvider for TestBackend {
         fn watch_addition(&self, addition: Addition) -> Result<EventReceiver<Event>> {
             if !self.additions.contains(addition) {
                 return Err(Error::Unsupported);
@@ -4646,7 +4653,7 @@ mod tests {
 
         assert!(
             lattice
-                .watch_with_additions(EventFilter::ALL, Addition::all())
+                .watch_with_additions(EventFilter::ALL, Addition::ALL)
                 .is_ok(),
             "a domain covered only by a requested and reported Addition must not be rejected"
         );

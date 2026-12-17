@@ -1,4 +1,6 @@
-bitflags::bitflags! {
+pub use cap_potentia_core::CapabilityProvider;
+
+cap_potentia_core::capabilities! {
     /// Runtime-dependent operating system features that cannot be expressed
     /// through Rust trait implementation alone.
     ///
@@ -20,79 +22,65 @@ bitflags::bitflags! {
     ///     let watcher = lattice.watch_filtered(EventFilter::none().routes())?;
     /// }
     /// ```
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct Capability: u64 {
+    pub Capability: u64 {
         /// The backend supports IPv6 for this domain.
-        const IPV6 = 1 << 0;
+        IPV6 = 1 << 0,
         /// The backend supports VRF (virtual routing and forwarding).
-        const VRF = 1 << 1;
+        VRF = 1 << 1,
         /// The backend supports network namespaces.
-        const NAMESPACES = 1 << 2;
+        NAMESPACES = 1 << 2,
         /// The backend delivers native route-change notifications.
-        const ROUTE_MONITORING = 1 << 3;
+        ROUTE_MONITORING = 1 << 3,
         /// The backend can replace resolver configuration through a supported
         /// operating-system mechanism.
-        const DNS_MUTATION = 1 << 4;
+        DNS_MUTATION = 1 << 4,
         /// The backend can request an interface's administrative up/down
         /// state through a supported operating-system mechanism.
         ///
         /// This is a feature gate, not proof that the current process has the
         /// privilege or policy permission to change the interface.
-        const INTERFACE_ADMIN_STATE = 1 << 5;
+        INTERFACE_ADMIN_STATE = 1 << 5,
         /// The backend can request an interface MTU through a supported
         /// operating-system mechanism.
         ///
         /// This is a feature gate, not proof that the current process has the
         /// privilege or policy permission to change the interface.
-        const INTERFACE_MTU = 1 << 6;
+        INTERFACE_MTU = 1 << 6,
         /// The backend delivers native interface-change notifications.
-        const INTERFACE_MONITORING = 1 << 7;
+        INTERFACE_MONITORING = 1 << 7,
         /// The backend delivers native neighbor-table change notifications.
-        const NEIGHBOR_MONITORING = 1 << 8;
+        NEIGHBOR_MONITORING = 1 << 8,
         /// The backend delivers native interface-address change notifications.
-        const ADDRESS_MONITORING = 1 << 9;
+        ADDRESS_MONITORING = 1 << 9,
         /// The backend can add and remove static ARP/NDP neighbor entries
         /// through a supported operating-system mechanism.
         ///
         /// This is a feature gate, not proof that the current process has the
         /// privilege or policy permission to change a neighbor entry.
-        const NEIGHBOR_MUTATION = 1 << 10;
+        NEIGHBOR_MUTATION = 1 << 10,
         /// The backend can add and remove routes through a supported
         /// operating-system mechanism.
         ///
         /// This is a feature gate, not proof that the current process has the
         /// privilege or policy permission to change a route.
-        const ROUTE_MUTATION = 1 << 11;
+        ROUTE_MUTATION = 1 << 11,
         /// The backend can replace its managed native-firewall policy
         /// through a supported operating-system mechanism (Linux nftables,
         /// Windows WFP, macOS pf).
         ///
         /// This is a feature gate, not proof that the current process has the
         /// privilege or policy permission to change firewall state.
-        const FIREWALL_MUTATION = 1 << 12;
-        /// Every currently modeled event domain is deliverable by the
-        /// backend. This is the capability required by an all-domain
-        /// [`EventProvider::watch`](crate::EventProvider::watch) request.
-        const MONITORING = Self::ROUTE_MONITORING.bits()
-            | Self::INTERFACE_MONITORING.bits()
-            | Self::NEIGHBOR_MONITORING.bits()
-            | Self::ADDRESS_MONITORING.bits();
+        FIREWALL_MUTATION = 1 << 12,
     }
 }
 
-/// Reports which runtime-dependent [`Capability`] flags the connected
-/// backend currently has available.
-///
-/// Every backend implements this (it costs nothing when there's nothing to
-/// report — an empty flag set is a valid answer), which is why `capabilities`
-/// returns a bare `Capability` rather than `Result<Capability>`: unlike the
-/// other provider traits, there is no OS call here that can fail in a way
-/// worth surfacing to the caller. `addresses`-style methods that really do
-/// call into the OS keep returning `Result`.
-pub trait CapabilityProvider {
-    /// Returns the runtime-dependent capabilities the connected backend
-    /// currently has available.
-    fn capabilities(&self) -> Capability;
+impl Capability {
+    /// Every currently modeled event domain is deliverable by the backend.
+    /// This is an aggregate, not another native flag.
+    pub const MONITORING: Self = Self::ROUTE_MONITORING
+        .union(Self::INTERFACE_MONITORING)
+        .union(Self::NEIGHBOR_MONITORING)
+        .union(Self::ADDRESS_MONITORING);
 }
 
 #[cfg(test)]
@@ -106,6 +94,20 @@ mod tests {
             Capability::INTERFACE_MTU.bits()
         );
         assert!(!Capability::INTERFACE_ADMIN_STATE.contains(Capability::INTERFACE_MTU));
+    }
+
+    #[test]
+    fn aggregate_is_not_an_independent_registered_flag() {
+        use cap_potentia_core::DescribedSet;
+
+        assert_eq!(Capability::MONITORING.count(), 4);
+        assert!(Capability::ALL.contains(Capability::MONITORING));
+        assert_eq!(Capability::named("MONITORING"), None);
+        assert_eq!(
+            Capability::named("NEIGHBOR_MONITORING"),
+            Some(Capability::NEIGHBOR_MONITORING)
+        );
+        assert!(Capability::from_bits(1 << 13).is_none());
     }
 
     #[test]

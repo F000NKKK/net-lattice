@@ -25,6 +25,10 @@
 
 ---
 
+Нативные возможности и дополнения используют Cap Potentia Core 0.1.0.
+Бэкенды Net задают `type Set = Capability`, дополнения обнаруживаются через
+`AdditionDiscovery<Set = Addition>` без запуска опроса. `MONITORING` требует все домены событий.
+
 ## 📖 Обзор
 
 **Net Lattice** — современная кроссплатформенная библиотека для Rust,
@@ -161,7 +165,7 @@ Administrator.
 ### Уровень Addition
 
 `Addition` — отдельный от `Capability` тип флагов: backend сообщает о нём
-через `AdditionProvider::additions()`, только если у него нет никакого
+через `AdditionDiscovery::additions()`, только если у него нет никакого
 native-механизма для соответствующей возможности вообще, а запрос идёт
 через `Lattice::watch_with_additions`, а не `watch`/`watch_filtered`.
 `Addition` никогда не отображается обычной галочкой `Capability` ни в
@@ -173,7 +177,7 @@ native-механизма для соответствующей возможно
 
 У Linux и macOS есть native `Capability::NEIGHBOR_MONITORING` (✅ в
 таблице выше), поэтому ни один из них не сообщает об этом `Addition` —
-поведение `AdditionProvider` по умолчанию (`additions()` → пусто)
+поведение `AdditionDiscovery` по умолчанию (`additions()` → пусто)
 остаётся без изменений на обоих. Windows сообщает
 `Addition::NEIGHBOR_MONITORING_POLLING`: опциональную замену, которая
 синтезирует события `Added`/`Removed`/`Changed` из последовательных
@@ -182,7 +186,7 @@ native-механизма для соответствующей возможно
 доставки событий (полное описание гарантии и обоснование конвенции — в
 разделах [ARCHITECTURE.ru.md](ARCHITECTURE.ru.md) «Platform Support
 Matrix and Gaps» и «Гарантии доставки событий»). Бит `additions`, не
-заявленный `AdditionProvider::additions()` подключённого backend'а, молча
+заявленный `AdditionDiscovery::additions()` подключённого backend'а, молча
 не активируется, а не приводит к ошибке — так же, как и `Capability`,
 следуя принципу «запрашивай, а не предполагай»; поэтому вызывающий код
 может безусловно запросить `NEIGHBOR_MONITORING_POLLING` и просто не

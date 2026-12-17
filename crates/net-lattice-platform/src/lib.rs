@@ -35,11 +35,12 @@ mod neighbor_provider;
 mod route_provider;
 mod snapshot_provider;
 
-pub use addition::{Addition, AdditionProvider};
+pub use addition::{Addition, AdditionDiscovery, AdditionProvider};
 pub use address_mutator::AddressMutator;
 pub use address_provider::AddressProvider;
 #[cfg(feature = "async")]
 pub use async_event_provider::{AsyncEventReceiver, AsyncEventSender};
+pub use cap_potentia_core::DescribedSet;
 pub use capability::{Capability, CapabilityProvider};
 pub use dns_mutator::DnsMutator;
 pub use dns_provider::DnsProvider;

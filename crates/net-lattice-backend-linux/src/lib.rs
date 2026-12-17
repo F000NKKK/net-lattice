@@ -25,9 +25,9 @@ use net_lattice_model::neighbor::{NeighborEntry, NeighborId, NeighborState, Stat
 use net_lattice_model::route::{Route, RouteConfig, RouteId};
 use net_lattice_model::{IpAddress, Network};
 use net_lattice_platform::{
-    AdditionProvider, AddressMutator, AddressProvider, Capability, CapabilityProvider, DnsMutator,
-    DnsProvider, EventProvider, EventReceiver, InterfaceMutator, InterfaceProvider,
-    NeighborMutator, NeighborProvider, RouteMutator, RouteProvider,
+    Addition, AdditionDiscovery, AdditionProvider, AddressMutator, AddressProvider, Capability,
+    CapabilityProvider, DnsMutator, DnsProvider, EventProvider, EventReceiver, InterfaceMutator,
+    InterfaceProvider, NeighborMutator, NeighborProvider, RouteMutator, RouteProvider,
 };
 #[cfg(feature = "async")]
 use net_lattice_platform::{AsyncEventProvider, AsyncEventReceiver};
@@ -810,6 +810,8 @@ fn resolv_conf_error(err: &std::io::Error) -> Error {
 }
 
 impl CapabilityProvider for LinuxBackend {
+    type Set = Capability;
+
     /// `IPV6` unconditionally: every provider this backend implements
     /// (routes, interfaces, neighbors, addresses) already handles both
     /// address families. Netlink delivers every currently modeled event
@@ -929,6 +931,10 @@ impl EventProvider for LinuxBackend {
 /// group), so it has no addition-tier workaround to offer — the default
 /// `AdditionProvider` methods (report no additions, reject any
 /// `watch_addition` request) are exactly correct here at zero extra code.
+impl AdditionDiscovery for LinuxBackend {
+    type Set = Addition;
+}
+
 impl AdditionProvider for LinuxBackend {}
 
 /// Async monitoring uses the injected native Async Lattice reactor when
