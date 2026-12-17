@@ -23,8 +23,8 @@ link-lattice-backend-darwin = { git = "https://github.com/F000NKKK/link-lattice"
 link-lattice-backend-windows = { git = "https://github.com/F000NKKK/link-lattice", rev = "4bfa7e7a240cfe6671835eb9159e8822683972b8", version = "0.1.0" }
 # Canonical link-layer model shared by Net and Tunnel Lattice.
 link-lattice-model = { git = "https://github.com/F000NKKK/link-lattice", rev = "4bfa7e7a240cfe6671835eb9159e8822683972b8", version = "0.1.0" }
-# Temporary exact revision until the shared channel API is published.
-async-lattice = { version = "=0.2.0" }
+# Canonical published runtime shared across the Lattice stack.
+async-lattice = { version = "=0.3.0" }
 net-lattice-core = { path = "crates/net-lattice-core", version = "2.0.0" }
 net-lattice-ip = { path = "crates/net-lattice-ip", version = "2.0.0" }
 
