@@ -81,6 +81,6 @@ applies. The facade's `Lattice::watch_async` uses the bounded native receiver.
 Licensed under the
 [Mozilla Public License 2.0](https://github.com/F000NKKK/net-lattice/blob/main/LICENSE).
 
-The blocking adapter uses an exact-capacity shared Async Lattice FIFO.
+The blocking adapter uses an exact-capacity shared Async Lattice 0.5.0 FIFO.
 Dropping the stream closes the queue before joining the existing worker;
 no additional runtime is selected.

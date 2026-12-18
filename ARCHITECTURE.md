@@ -121,11 +121,14 @@ Run from the workspace root with Python 3 and Cargo:
 ```sh
 python3 scripts/check_architecture.py --self-test
 python3 scripts/check_architecture.py
+python3 scripts/check_architecture.py --resolved
 ```
 
 CI runs these checks in an independent architecture job, so formatting or native
-coverage failures cannot suppress the declaration-level result. Existing resolved
-runtime graph checks remain in the platform coverage jobs.
+coverage failures cannot suppress the result. The resolved all-features check
+enforces single published Async/Materia 0.5.0 and Cap Potentia 0.1.0 package
+identities and a common pinned Link revision. Existing runtime graph checks
+remain in the platform coverage jobs.
 Fixture tests exercise permitted and rejected declarations. This check is
 not a transitive dependency audit, a Rust source/unsafe audit, or a full
 feature-resolution test; dev dependencies are intentionally outside this
@@ -595,7 +598,7 @@ macOS PF_ROUTE reader thread write to a bounded,
 executor-independent channel. All native async transports use
 the same bounded delivery and resynchronization semantics as `EventReceiver`.
 The generic bounded queue, resync marker and wake registration are implemented
-by the shared `async-lattice` crate. Net Lattice retains its public event types,
+by the shared `async-lattice` 0.5.0 crate. Net Lattice retains its public event types,
 error mapping and native subscription ownership.
 
 ## State Model: Imperative and Declarative

@@ -36,6 +36,7 @@ jobs:
         run: |
           python3 scripts/check_architecture.py --self-test
           python3 scripts/check_architecture.py
+          python3 scripts/check_architecture.py --resolved
 
   coverage:
     name: coverage (${{ matrix.os }})

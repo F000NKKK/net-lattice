@@ -25,7 +25,9 @@ native platform backends.
 This crate intentionally depends on `net-lattice-core`, not
 `net-lattice-model`. The facade binds provider associated types to the
 workspace's concrete domain model. The optional `async` feature uses the
-shared `async-lattice` bounded event channel without selecting a runtime.
+shared `async-lattice` 0.5.0 bounded event channel without selecting a runtime.
+Capability and addition discovery use the canonical Cap Potentia Core 0.1.0
+traits and domain sets; discovery is separate from activating an addition.
 
 > Application code normally uses the
 > [`net-lattice`](https://crates.io/crates/net-lattice) facade; backend
@@ -74,8 +76,8 @@ net-lattice-platform = "2.0"
 ```rust
 use net_lattice_platform::{Capability, CapabilityProvider};
 
-fn supports_route_monitoring<P: CapabilityProvider>(provider: &P) -> bool {
-    provider.capabilities().contains(Capability::ROUTE_MONITORING)
+fn supports_route_monitoring<P: CapabilityProvider<Set = Capability>>(provider: &P) -> bool {
+    provider.supports(Capability::ROUTE_MONITORING)
 }
 ```
 

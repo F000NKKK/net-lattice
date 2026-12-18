@@ -203,8 +203,9 @@ net-lattice = "2.0"
 # net-lattice = { version = "2.0", features = ["async"] }
 ```
 
-Фича `async` добавляет подписку в виде `futures::Stream` на каналах Async Lattice
-и не выбирает рантайм за вызывающий код. В зависимостях проекта нет Tokio
+Фича `async` добавляет подписку в виде `futures::Stream` на каналах Async Lattice 0.5.0
+и не выбирает рантайм за вызывающий код. Передаваемый нативный RuntimeHandle
+должен относиться к тому же релизу Async Lattice. В зависимостях проекта нет Tokio
 и `async-io`, в том числе у тестов бэкендов. На Linux для сборки также нужны
 dev-пакеты `libmnl` и `libnftnl`; см. [настройку Linux](#linux).
 

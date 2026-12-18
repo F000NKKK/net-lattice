@@ -12,6 +12,12 @@
   runtimes, implicit background tasks or silent degraded platform fallbacks.
 - Materia owns generic memory primitives; Async owns scheduling and I/O
   contracts. Protocols must not duplicate shared memory or runtime primitives.
+- Cap Potentia owns capability sets, provider traits, requirement evaluation
+  and capability errors. Keep domain flags and operation semantics in their
+  owning domain; reuse Cap Potentia rather than implementing a second generic
+  capability engine. Discovery does not grant authorization or guarantee
+  readiness; never merge unrelated domain scopes or force a capability
+  dependency into a pure codec.
 - Preserve existing public contracts and platform semantics. Document deliberate
   architecture decisions before changing public APIs. Use explicit capabilities.
 

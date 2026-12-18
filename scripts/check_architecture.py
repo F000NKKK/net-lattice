@@ -16,11 +16,63 @@ PLATFORM = "net-lattice-platform"
 ASYNC = "net-lattice-async"
 FACADE = "net-lattice"
 RUNTIME = "async-lattice"
+REGISTRY_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+FOUNDATIONS = {RUNTIME: "0.5.0", "mem-materia": "0.5.0", "cap-potentia": "0.1.0"}
+REQUIRED_FOUNDATIONS = {RUNTIME, "async-lattice-core", "mem-materia-core",
+                        "cap-potentia-core"}
 BACKENDS = {
     "net-lattice-backend-linux": "linux",
     "net-lattice-backend-windows": "windows",
     "net-lattice-backend-darwin": "macos",
 }
+
+
+def foundation_version(name):
+    for family, version in FOUNDATIONS.items():
+        if name == family or name.startswith(family + "-"):
+            return version
+    return None
+
+
+def resolved_violations(metadata):
+    """Verify one canonical published identity per resolved foundation package."""
+    errors = []
+    by_name = {}
+    link_sources = set()
+    for package in metadata["packages"]:
+        name = package["name"]
+        expected = foundation_version(name)
+        if name == "link-lattice" or name.startswith("link-lattice-"):
+            link_sources.add(package["source"])
+            by_name.setdefault(name, []).append(package)
+        if expected is None:
+            continue
+        by_name.setdefault(name, []).append(package)
+        if package["version"] != expected or package["source"] != REGISTRY_SOURCE:
+            errors.append(f"{name}: expected registry {expected}, got {package['id']}")
+    for name in sorted(REQUIRED_FOUNDATIONS - by_name.keys()):
+        errors.append(f"{name}: missing resolved foundation")
+    for name, packages in sorted(by_name.items()):
+        if len(packages) != 1:
+            errors.append(f"{name}: multiple resolved identities")
+    if "link-lattice-model" not in by_name or len(link_sources) != 1 or any(
+        not source or not source.startswith("git+https://github.com/F000NKKK/link-lattice?rev=")
+        for source in link_sources
+    ):
+        errors.append("Link Lattice must resolve to one pinned canonical Git revision")
+    return errors
+
+
+def resolved_fixture():
+    packages = [
+        {"name": name, "version": foundation_version(name), "source": REGISTRY_SOURCE,
+         "id": name + "@" + foundation_version(name)}
+        for name in sorted(REQUIRED_FOUNDATIONS)
+    ]
+    packages.append({"name": "link-lattice-model", "version": "0.1.0",
+                     "source": "git+https://github.com/F000NKKK/link-lattice?rev=abc#abc",
+                     "id": "link-lattice-model@0.1.0"})
+    return {"packages": packages}
 
 
 def target(os):
@@ -122,18 +174,22 @@ def violations(metadata):
         if name not in POLICY:
             continue
         for dep in package["dependencies"]:
+            version = foundation_version(dep["name"])
+            if version is not None and (
+                dep.get("source") != REGISTRY_SOURCE
+                or dep.get("req") != f"={version}"
+                or dep.get("path") is not None
+            ):
+                errors.append(f"{name}: {dep['name']} must be published crates.io {version}")
             if dep["kind"] == "dev":
                 continue  # Existing runtime test-graph checks cover dev dependencies.
             key = (dep["name"], dep["target"], dep["optional"])
             if dep["kind"] not in (None, "normal") or key not in POLICY[name]:
                 errors.append(f"{name}: forbidden {dep['kind'] or 'normal'} edge {key!r}")
             if dep["name"] == "cap-potentia-core" and (
-                dep.get("source") != "registry+https://github.com/rust-lang/crates.io-index"
-                or dep.get("req") != "=0.1.0"
-                or dep.get("path") is not None
-                or dep.get("uses_default_features") is not False
+                dep.get("uses_default_features") is not False
             ):
-                errors.append(f"{name}: Cap Potentia must be published crates.io 0.1.0")
+                errors.append(f"{name}: Cap Potentia Core must disable default features")
             if dep["name"] in by_name:
                 expected = Path(by_name[dep["name"]]["manifest_path"]).parent
                 actual = dep.get("path")
@@ -173,9 +229,8 @@ def fixture():
                 {"name": dep, "target": cfg, "optional": opt, "kind": None,
                  "features": sorted(requested_features(name, {"name": dep, "target": cfg})),
                  "path": str(ROOT / "crates" / dep) if dep in POLICY else None,
-                 "source": "registry+https://github.com/rust-lang/crates.io-index"
-                 if dep == "cap-potentia-core" else None,
-                 "req": "=0.1.0" if dep == "cap-potentia-core" else None,
+                 "source": REGISTRY_SOURCE if foundation_version(dep) else None,
+                 "req": f"={foundation_version(dep)}" if foundation_version(dep) else None,
                  "uses_default_features": dep != "cap-potentia-core"}
                 for dep, cfg, opt in sorted(edges, key=repr)
             ],
@@ -263,23 +318,67 @@ class BoundaryTests(unittest.TestCase):
         })
         self.assertEqual(violations(self.data), [])
 
+    def test_foundation_declaration_version_and_source(self):
+        dep = next(d for d in self.package(ASYNC)["dependencies"] if d["name"] == RUNTIME)
+        for source, req in ((None, "=0.5.0"), (REGISTRY_SOURCE, "=0.3.0"),
+                            (REGISTRY_SOURCE, "^0.5.0")):
+            with self.subTest(source=source, req=req):
+                dep.update(source=source, req=req)
+                self.assertTrue(any("published crates.io" in e for e in violations(self.data)))
+
+    def test_dev_foundation_must_also_use_canonical_version(self):
+        self.package(CORE)["dependencies"].append({
+            "name": RUNTIME, "kind": "dev", "target": None, "optional": False,
+            "source": REGISTRY_SOURCE, "req": "=0.3.0",
+        })
+        self.assertTrue(any("published crates.io" in e for e in violations(self.data)))
+
+    def test_resolved_foundations(self):
+        self.assertEqual(resolved_violations(resolved_fixture()), [])
+        for name in REQUIRED_FOUNDATIONS:
+            with self.subTest(name=name):
+                data = resolved_fixture()
+                package = next(p for p in data["packages"] if p["name"] == name)
+                package["source"] = None
+                self.assertTrue(any("expected registry" in e for e in resolved_violations(data)))
+
+    def test_resolved_duplicate_and_missing_foundation(self):
+        data = resolved_fixture()
+        data["packages"].append(dict(data["packages"][0], version="0.3.0"))
+        self.assertTrue(any("multiple resolved identities" in e for e in resolved_violations(data)))
+        data["packages"] = [p for p in data["packages"] if p["name"] != RUNTIME]
+        self.assertTrue(any("missing resolved foundation" in e for e in resolved_violations(data)))
+
+    def test_resolved_link_revision_split(self):
+        data = resolved_fixture()
+        data["packages"].append({"name": "link-lattice-platform", "version": "0.1.0",
+                                 "source": "git+https://github.com/F000NKKK/link-lattice?rev=def#def",
+                                 "id": "link-lattice-platform@0.1.0"})
+        self.assertTrue(any("one pinned canonical Git revision" in e for e in resolved_violations(data)))
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--resolved", action="store_true",
+                        help="check the resolved all-features foundation identities")
     args = parser.parse_args()
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(BoundaryTests)
         return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+    flags = ["--all-features"] if args.resolved else ["--no-deps"]
     metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        ["cargo", "metadata", *flags, "--format-version", "1"],
         cwd=ROOT, text=True,
     ))
-    errors = violations(metadata)
+    errors = resolved_violations(metadata) if args.resolved else violations(metadata)
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print(f"Architecture boundaries verified for {len(POLICY)} workspace crates.")
+    if args.resolved:
+        print("Resolved foundation identities verified.")
+    else:
+        print(f"Architecture boundaries verified for {len(POLICY)} workspace crates.")
     return 0
 
 

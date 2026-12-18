@@ -19,12 +19,12 @@ keywords = ["networking", "netlink", "cross-platform", "systems", "os"]
 # why each crate's version is independent rather than tied to a single
 # workspace-wide number.
 [workspace.dependencies]
-link-lattice-backend-darwin = { git = "https://github.com/F000NKKK/link-lattice", rev = "5156a298bba2d36223d031eac9aec3b6867a353e", version = "0.1.0" }
-link-lattice-backend-windows = { git = "https://github.com/F000NKKK/link-lattice", rev = "5156a298bba2d36223d031eac9aec3b6867a353e", version = "0.1.0" }
+link-lattice-backend-darwin = { git = "https://github.com/F000NKKK/link-lattice", rev = "323ed9c0b56d4bf228e9544887baa9d71ef9e201", version = "0.1.0" }
+link-lattice-backend-windows = { git = "https://github.com/F000NKKK/link-lattice", rev = "323ed9c0b56d4bf228e9544887baa9d71ef9e201", version = "0.1.0" }
 # Canonical link-layer model shared by Net and Tunnel Lattice.
-link-lattice-model = { git = "https://github.com/F000NKKK/link-lattice", rev = "5156a298bba2d36223d031eac9aec3b6867a353e", version = "0.1.0", default-features = false }
+link-lattice-model = { git = "https://github.com/F000NKKK/link-lattice", rev = "323ed9c0b56d4bf228e9544887baa9d71ef9e201", version = "0.1.0", default-features = false }
 # Canonical published runtime shared across the Lattice stack.
-async-lattice = { version = "=0.3.0" }
+async-lattice = { version = "=0.5.0" }
 net-lattice-core = { path = "crates/net-lattice-core", version = "2.0.0" }
 net-lattice-ip = { path = "crates/net-lattice-ip", version = "2.0.0" }
 

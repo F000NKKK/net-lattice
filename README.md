@@ -193,8 +193,9 @@ net-lattice = "2.0"
 # net-lattice = { version = "2.0", features = ["async"] }
 ```
 
-`async` adds a `futures::Stream` watcher backed by Async Lattice channels without
-selecting a runtime for the caller. The workspace does not depend on Tokio or
+`async` adds a `futures::Stream` watcher backed by Async Lattice 0.5.0 channels without
+selecting a runtime for the caller. Injected native runtime handles must use
+the same Async Lattice release. The workspace does not depend on Tokio or
 `async-io`, including for backend tests. On Linux, building also needs the `libmnl`
 and `libnftnl` development packages; see [Linux setup](#linux).
 
