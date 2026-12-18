@@ -17,9 +17,9 @@ ASYNC = "net-lattice-async"
 FACADE = "net-lattice"
 RUNTIME = "async-lattice"
 REGISTRY_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
-FOUNDATIONS = {RUNTIME: "0.5.0", "mem-materia": "0.5.0", "cap-potentia": "0.1.0"}
+FOUNDATIONS = {RUNTIME: "0.5.0", "mem-materia": "0.5.0", "cap-potentia": "0.1.0", "link-lattice": "0.1.0"}
 REQUIRED_FOUNDATIONS = {RUNTIME, "async-lattice-core", "mem-materia-core",
-                        "cap-potentia-core"}
+                        "cap-potentia-core", "link-lattice-model"}
 BACKENDS = {
     "net-lattice-backend-linux": "linux",
     "net-lattice-backend-windows": "windows",
@@ -38,13 +38,9 @@ def resolved_violations(metadata):
     """Verify one canonical published identity per resolved foundation package."""
     errors = []
     by_name = {}
-    link_sources = set()
     for package in metadata["packages"]:
         name = package["name"]
         expected = foundation_version(name)
-        if name == "link-lattice" or name.startswith("link-lattice-"):
-            link_sources.add(package["source"])
-            by_name.setdefault(name, []).append(package)
         if expected is None:
             continue
         by_name.setdefault(name, []).append(package)
@@ -55,11 +51,6 @@ def resolved_violations(metadata):
     for name, packages in sorted(by_name.items()):
         if len(packages) != 1:
             errors.append(f"{name}: multiple resolved identities")
-    if "link-lattice-model" not in by_name or len(link_sources) != 1 or any(
-        not source or not source.startswith("git+https://github.com/F000NKKK/link-lattice?rev=")
-        for source in link_sources
-    ):
-        errors.append("Link Lattice must resolve to one pinned canonical Git revision")
     return errors
 
 
@@ -69,9 +60,6 @@ def resolved_fixture():
          "id": name + "@" + foundation_version(name)}
         for name in sorted(REQUIRED_FOUNDATIONS)
     ]
-    packages.append({"name": "link-lattice-model", "version": "0.1.0",
-                     "source": "git+https://github.com/F000NKKK/link-lattice?rev=abc#abc",
-                     "id": "link-lattice-model@0.1.0"})
     return {"packages": packages}
 
 
@@ -342,6 +330,14 @@ class BoundaryTests(unittest.TestCase):
                 package["source"] = None
                 self.assertTrue(any("expected registry" in e for e in resolved_violations(data)))
 
+    def test_resolved_link_wrong_version_and_duplicate(self):
+        data = resolved_fixture()
+        link = next(p for p in data["packages"] if p["name"] == "link-lattice-model")
+        data["packages"].append(dict(link, version="0.2.0"))
+        errors = resolved_violations(data)
+        self.assertTrue(any("expected registry" in e for e in errors))
+        self.assertTrue(any("multiple resolved identities" in e for e in errors))
+
     def test_resolved_duplicate_and_missing_foundation(self):
         data = resolved_fixture()
         data["packages"].append(dict(data["packages"][0], version="0.3.0"))
@@ -349,12 +345,12 @@ class BoundaryTests(unittest.TestCase):
         data["packages"] = [p for p in data["packages"] if p["name"] != RUNTIME]
         self.assertTrue(any("missing resolved foundation" in e for e in resolved_violations(data)))
 
-    def test_resolved_link_revision_split(self):
+    def test_resolved_link_git_source(self):
         data = resolved_fixture()
         data["packages"].append({"name": "link-lattice-platform", "version": "0.1.0",
                                  "source": "git+https://github.com/F000NKKK/link-lattice?rev=def#def",
                                  "id": "link-lattice-platform@0.1.0"})
-        self.assertTrue(any("one pinned canonical Git revision" in e for e in resolved_violations(data)))
+        self.assertTrue(any("expected registry" in e for e in resolved_violations(data)))
 
 
 def main():
