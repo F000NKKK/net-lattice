@@ -217,17 +217,27 @@ impl AddressMutator for LinuxBackend {
 
     fn remove_address(&self, address: Self::InterfaceAddress) -> Result<()> {
         let mut socket = self.dump.lock().map_err(|_| Error::InvalidState)?;
-        for message in socket.dump(RouteNetlinkMessage::GetAddress(AddressMessage::default()))? {
-            let RouteNetlinkMessage::NewAddress(message) = message else {
-                return Err(Error::Platform(PlatformErrorCode::Linux(0)));
-            };
-            if message_to_interface_address(&message)
-                .is_some_and(|observed| observed.id == address.id)
-            {
-                return socket.change(RouteNetlinkMessage::DelAddress(message), 0);
-            }
+        let mut found = None;
+        let mut invalid = false;
+        socket.dump_each(
+            RouteNetlinkMessage::GetAddress(AddressMessage::default()),
+            |message| match message {
+                RouteNetlinkMessage::NewAddress(message) => {
+                    if found.is_none()
+                        && message_to_interface_address(&message)
+                            .is_some_and(|observed| observed.id == address.id)
+                    {
+                        found = Some(message);
+                    }
+                }
+                _ => invalid = true,
+            },
+        )?;
+        if invalid {
+            return Err(Error::Platform(PlatformErrorCode::Linux(0)));
         }
-        Err(Error::NotFound)
+        let message = found.ok_or(Error::NotFound)?;
+        socket.change(RouteNetlinkMessage::DelAddress(message), 0)
     }
 }
 
