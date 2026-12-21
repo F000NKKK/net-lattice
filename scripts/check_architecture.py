@@ -75,7 +75,7 @@ def edge(name, os=None, optional=False):
 
 POLICY = {
     CORE: set(),
-    IP: set(),
+    IP: {edge("ip-lattice-model")},
     MODEL: {edge(CORE), edge(IP), edge("link-lattice-model")},
     PLATFORM: {edge(CORE), edge("cap-potentia-core"), edge(RUNTIME, optional=True)},
     ASYNC: {edge(CORE), edge(PLATFORM), edge(RUNTIME), edge("futures-core")},

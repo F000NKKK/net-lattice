@@ -19,6 +19,7 @@ keywords = ["networking", "netlink", "cross-platform", "systems", "os"]
 # why each crate's version is independent rather than tied to a single
 # workspace-wide number.
 [workspace.dependencies]
+ip-lattice-model = { git = "https://github.com/F000NKKK/ip-lattice", rev = "226bbcd1f026901e96ccadc4ea6eea1e527a8b81", version = "0.1.0", default-features = false }
 link-lattice-backend-darwin = { version = "=0.1.0" }
 link-lattice-backend-windows = { version = "=0.1.0" }
 # Canonical link-layer model shared by Net and Tunnel Lattice.

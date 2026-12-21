@@ -13,3 +13,4 @@ description = "Typed IPv4/IPv6 address and network primitives, with no operating
 readme = "README.md"
 
 [dependencies]
+ip-lattice-model.workspace = true
