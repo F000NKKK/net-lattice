@@ -53,12 +53,22 @@ impl DumpSocket {
         &mut self,
         request: RouteNetlinkMessage,
     ) -> Result<Vec<RouteNetlinkMessage>> {
-        self.exchange(request, NLM_F_DUMP, false)
+        let mut messages = Vec::new();
+        self.dump_each(request, |message| messages.push(message))?;
+        Ok(messages)
+    }
+
+    pub(crate) fn dump_each(
+        &mut self,
+        request: RouteNetlinkMessage,
+        visit: impl FnMut(RouteNetlinkMessage),
+    ) -> Result<()> {
+        self.exchange(request, NLM_F_DUMP, false, visit)
     }
 
     /// Sends one change and waits for its matching kernel acknowledgement.
     pub(crate) fn change(&mut self, request: RouteNetlinkMessage, flags: u16) -> Result<()> {
-        self.exchange(request, NLM_F_ACK | flags, true).map(drop)
+        self.exchange(request, NLM_F_ACK | flags, true, |_| {})
     }
 
     fn exchange(
@@ -66,7 +76,8 @@ impl DumpSocket {
         request: RouteNetlinkMessage,
         flags: u16,
         expect_ack: bool,
-    ) -> Result<Vec<RouteNetlinkMessage>> {
+        mut visit: impl FnMut(RouteNetlinkMessage),
+    ) -> Result<()> {
         self.sequence = self.sequence.wrapping_add(1).max(1);
         let mut header = NetlinkHeader::default();
         header.flags = NLM_F_REQUEST | flags;
@@ -79,7 +90,6 @@ impl DumpSocket {
         if retry(|| self.socket.send(&self.request_bytes, 0))? != self.request_bytes.len() {
             return Err(malformed());
         }
-        let mut messages = Vec::new();
         let mut interrupted = false;
         loop {
             let datagram = &mut self.datagram;
@@ -102,9 +112,9 @@ impl DumpSocket {
                 self.sequence,
                 expect_ack,
                 &mut interrupted,
-                &mut messages,
+                &mut visit,
             )? {
-                return Ok(messages);
+                return Ok(());
             }
         }
     }
@@ -115,7 +125,7 @@ fn decode(
     sequence: u32,
     expect_ack: bool,
     interrupted: &mut bool,
-    messages: &mut Vec<RouteNetlinkMessage>,
+    visit: &mut impl FnMut(RouteNetlinkMessage),
 ) -> Result<bool> {
     let mut remaining = data;
     while !remaining.is_empty() {
@@ -129,7 +139,7 @@ fn decode(
         if message.header.sequence_number == sequence {
             *interrupted |= message.header.flags & NLM_F_DUMP_INTR != 0;
             match message.payload {
-                NetlinkPayload::InnerMessage(value) if !expect_ack => messages.push(value),
+                NetlinkPayload::InnerMessage(value) if !expect_ack => visit(value),
                 NetlinkPayload::Done(done) => {
                     if expect_ack {
                         return Err(malformed());
@@ -194,7 +204,7 @@ mod tests {
         ));
         data.extend(encode(NetlinkPayload::Done(DoneMessage::default()), 7, 0));
         let mut messages = Vec::new();
-        assert!(decode(&data, 7, false, &mut false, &mut messages).unwrap());
+        assert!(decode(&data, 7, false, &mut false, &mut |message| messages.push(message)).unwrap());
         assert_eq!(messages.len(), 1);
     }
 
@@ -205,14 +215,14 @@ mod tests {
             7,
             NLM_F_DUMP_INTR,
         );
-        assert!(decode(&done, 7, false, &mut false, &mut Vec::new()).is_err());
+        assert!(decode(&done, 7, false, &mut false, &mut |_| {}).is_err());
         assert!(
             decode(
                 &done[..done.len() - 1],
                 7,
                 false,
                 &mut false,
-                &mut Vec::new()
+                &mut |_| {}
             )
             .is_err()
         );
@@ -221,15 +231,15 @@ mod tests {
     #[test]
     fn changes_wait_for_matching_ack_and_preserve_kernel_errno() {
         let other = encode(NetlinkPayload::Error(ErrorMessage::default()), 8, 0);
-        assert!(!decode(&other, 7, true, &mut false, &mut Vec::new()).unwrap());
+        assert!(!decode(&other, 7, true, &mut false, &mut |_| {}).unwrap());
         let ack = encode(NetlinkPayload::Error(ErrorMessage::default()), 7, 0);
-        assert!(decode(&ack, 7, true, &mut false, &mut Vec::new()).unwrap());
+        assert!(decode(&ack, 7, true, &mut false, &mut |_| {}).unwrap());
         for errno in [libc::EPERM, libc::ENOENT, libc::EACCES] {
             let mut error = ErrorMessage::default();
             error.code = std::num::NonZeroI32::new(-errno);
             let nack = encode(NetlinkPayload::Error(error), 7, 0);
             assert!(
-                matches!(decode(&nack, 7, true, &mut false, &mut Vec::new()), Err(Error::Platform(PlatformErrorCode::Linux(code))) if code == -errno)
+                matches!(decode(&nack, 7, true, &mut false, &mut |_| {}), Err(Error::Platform(PlatformErrorCode::Linux(code))) if code == -errno)
             );
         }
     }

@@ -159,13 +159,19 @@ impl AddressProvider for LinuxBackend {
 
     fn addresses(&self) -> Result<Vec<Self::InterfaceAddress>> {
         let mut socket = self.dump.lock().map_err(|_| Error::InvalidState)?;
-        let messages = socket.dump(RouteNetlinkMessage::GetAddress(AddressMessage::default()))?;
         let mut addresses = Vec::new();
-        for message in messages {
-            let RouteNetlinkMessage::NewAddress(address) = message else {
-                return Err(Error::Platform(PlatformErrorCode::Linux(0)));
-            };
-            addresses.extend(message_to_interface_address(&address));
+        let mut invalid = false;
+        socket.dump_each(
+            RouteNetlinkMessage::GetAddress(AddressMessage::default()),
+            |message| match message {
+                RouteNetlinkMessage::NewAddress(address) => {
+                    addresses.extend(message_to_interface_address(&address));
+                }
+                _ => invalid = true,
+            },
+        )?;
+        if invalid {
+            return Err(Error::Platform(PlatformErrorCode::Linux(0)));
         }
         Ok(addresses)
     }
