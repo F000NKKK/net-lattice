@@ -17,9 +17,9 @@ ASYNC = "net-lattice-async"
 FACADE = "net-lattice"
 RUNTIME = "async-lattice"
 REGISTRY_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
-FOUNDATIONS = {RUNTIME: "0.5.0", "mem-materia": "0.5.0", "cap-potentia": "0.1.0", "link-lattice": "0.1.0"}
+FOUNDATIONS = {RUNTIME: "0.5.0", "mem-materia": "0.5.0", "cap-potentia": "0.1.0", "link-lattice": "0.1.0", "ip-lattice": "0.1.0"}
 REQUIRED_FOUNDATIONS = {RUNTIME, "async-lattice-core", "mem-materia-core",
-                        "cap-potentia-core", "link-lattice-model"}
+                        "cap-potentia-core", "link-lattice-model", "ip-lattice-model"}
 BACKENDS = {
     "net-lattice-backend-linux": "linux",
     "net-lattice-backend-windows": "windows",
