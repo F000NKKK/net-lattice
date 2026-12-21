@@ -204,7 +204,11 @@ mod tests {
         ));
         data.extend(encode(NetlinkPayload::Done(DoneMessage::default()), 7, 0));
         let mut messages = Vec::new();
-        assert!(decode(&data, 7, false, &mut false, &mut |message| messages.push(message)).unwrap());
+        assert!(
+            decode(&data, 7, false, &mut false, &mut |message| messages
+                .push(message))
+            .unwrap()
+        );
         assert_eq!(messages.len(), 1);
     }
 
@@ -216,16 +220,7 @@ mod tests {
             NLM_F_DUMP_INTR,
         );
         assert!(decode(&done, 7, false, &mut false, &mut |_| {}).is_err());
-        assert!(
-            decode(
-                &done[..done.len() - 1],
-                7,
-                false,
-                &mut false,
-                &mut |_| {}
-            )
-            .is_err()
-        );
+        assert!(decode(&done[..done.len() - 1], 7, false, &mut false, &mut |_| {}).is_err());
     }
 
     #[test]

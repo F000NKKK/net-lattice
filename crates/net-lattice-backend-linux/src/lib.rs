@@ -362,12 +362,13 @@ impl RouteProvider for LinuxBackend {
         let mut routes = Vec::new();
         for request in requests {
             let mut invalid = false;
-            socket.dump_each(RouteNetlinkMessage::GetRoute(request), |message| {
-                match message {
+            socket.dump_each(
+                RouteNetlinkMessage::GetRoute(request),
+                |message| match message {
                     RouteNetlinkMessage::NewRoute(route) => routes.extend(message_to_route(&route)),
                     _ => invalid = true,
-                }
-            })?;
+                },
+            )?;
             if invalid {
                 return Err(Error::Platform(PlatformErrorCode::Linux(0)));
             }
