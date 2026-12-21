@@ -16,6 +16,8 @@ use rtnetlink::packet_route::RouteNetlinkMessage;
 pub(crate) struct DumpSocket {
     socket: Socket,
     sequence: u32,
+    request_bytes: Vec<u8>,
+    datagram: Vec<u8>,
 }
 
 fn io_error(err: io::Error) -> Error {
@@ -42,6 +44,8 @@ impl DumpSocket {
         Ok(Self {
             socket,
             sequence: 0,
+            request_bytes: Vec::new(),
+            datagram: Vec::new(),
         })
     }
 
@@ -69,22 +73,24 @@ impl DumpSocket {
         header.sequence_number = self.sequence;
         let mut packet = NetlinkMessage::new(header, NetlinkPayload::InnerMessage(request));
         packet.finalize();
-        let mut bytes = vec![0; packet.buffer_len()];
-        packet.serialize(&mut bytes);
-        if retry(|| self.socket.send(&bytes, 0))? != bytes.len() {
+        self.request_bytes.clear();
+        self.request_bytes.resize(packet.buffer_len(), 0);
+        packet.serialize(&mut self.request_bytes);
+        if retry(|| self.socket.send(&self.request_bytes, 0))? != self.request_bytes.len() {
             return Err(malformed());
         }
         let mut messages = Vec::new();
         let mut interrupted = false;
         loop {
-            let mut datagram = Vec::new();
+            let datagram = &mut self.datagram;
+            datagram.clear();
             let (size, _) = retry(|| {
                 self.socket
-                    .recv_from(&mut datagram, libc::MSG_PEEK | libc::MSG_TRUNC)
+                    .recv_from(datagram, libc::MSG_PEEK | libc::MSG_TRUNC)
             })?;
             datagram.clear();
             datagram.reserve(size);
-            let (read, from) = retry(|| self.socket.recv_from(&mut datagram, libc::MSG_TRUNC))?;
+            let (read, from) = retry(|| self.socket.recv_from(datagram, libc::MSG_TRUNC))?;
             if read > datagram.len() || read == 0 {
                 return Err(malformed());
             }
@@ -92,7 +98,7 @@ impl DumpSocket {
                 continue;
             }
             if decode(
-                &datagram,
+                datagram,
                 self.sequence,
                 expect_ack,
                 &mut interrupted,
@@ -226,6 +232,21 @@ mod tests {
                 matches!(decode(&nack, 7, true, &mut false, &mut Vec::new()), Err(Error::Platform(PlatformErrorCode::Linux(code))) if code == -errno)
             );
         }
+    }
+
+    #[test]
+    fn repeated_dumps_reuse_socket_buffers() {
+        let mut socket = DumpSocket::open().expect("open route socket");
+        socket
+            .dump(RouteNetlinkMessage::GetLink(LinkMessage::default()))
+            .unwrap();
+        let request = socket.request_bytes.as_ptr();
+        let capacity = socket.request_bytes.capacity();
+        socket
+            .dump(RouteNetlinkMessage::GetLink(LinkMessage::default()))
+            .unwrap();
+        assert_eq!(socket.request_bytes.as_ptr(), request);
+        assert_eq!(socket.request_bytes.capacity(), capacity);
     }
 
     #[test]
