@@ -361,11 +361,15 @@ impl RouteProvider for LinuxBackend {
         ];
         let mut routes = Vec::new();
         for request in requests {
-            for message in socket.dump(RouteNetlinkMessage::GetRoute(request))? {
-                let RouteNetlinkMessage::NewRoute(route) = message else {
-                    return Err(Error::Platform(PlatformErrorCode::Linux(0)));
-                };
-                routes.extend(message_to_route(&route));
+            let mut invalid = false;
+            socket.dump_each(RouteNetlinkMessage::GetRoute(request), |message| {
+                match message {
+                    RouteNetlinkMessage::NewRoute(route) => routes.extend(message_to_route(&route)),
+                    _ => invalid = true,
+                }
+            })?;
+            if invalid {
+                return Err(Error::Platform(PlatformErrorCode::Linux(0)));
             }
         }
         Ok(routes)
@@ -509,14 +513,19 @@ impl InterfaceProvider for LinuxBackend {
 
     fn interfaces(&self) -> Result<Vec<Self::Interface>> {
         let mut socket = self.dump.lock().map_err(|_| Error::InvalidState)?;
-        let messages = socket.dump(RouteNetlinkMessage::GetLink(LinkMessage::default()))?;
-        messages
-            .into_iter()
-            .map(|message| match message {
-                RouteNetlinkMessage::NewLink(link) => Ok(message_to_interface(&link)),
-                _ => Err(Error::Platform(PlatformErrorCode::Linux(0))),
-            })
-            .collect()
+        let mut interfaces = Vec::new();
+        let mut invalid = false;
+        socket.dump_each(
+            RouteNetlinkMessage::GetLink(LinkMessage::default()),
+            |message| match message {
+                RouteNetlinkMessage::NewLink(link) => interfaces.push(message_to_interface(&link)),
+                _ => invalid = true,
+            },
+        )?;
+        if invalid {
+            return Err(Error::Platform(PlatformErrorCode::Linux(0)));
+        }
+        Ok(interfaces)
     }
 }
 
@@ -639,15 +648,19 @@ impl NeighborProvider for LinuxBackend {
 
     fn neighbors(&self) -> Result<Vec<Self::NeighborEntry>> {
         let mut socket = self.dump.lock().map_err(|_| Error::InvalidState)?;
-        let messages = socket.dump(RouteNetlinkMessage::GetNeighbour(
-            NeighbourMessage::default(),
-        ))?;
         let mut neighbors = Vec::new();
-        for message in messages {
-            let RouteNetlinkMessage::NewNeighbour(neighbor) = message else {
-                return Err(Error::Platform(PlatformErrorCode::Linux(0)));
-            };
-            neighbors.extend(message_to_neighbor(&neighbor));
+        let mut invalid = false;
+        socket.dump_each(
+            RouteNetlinkMessage::GetNeighbour(NeighbourMessage::default()),
+            |message| match message {
+                RouteNetlinkMessage::NewNeighbour(neighbor) => {
+                    neighbors.extend(message_to_neighbor(&neighbor));
+                }
+                _ => invalid = true,
+            },
+        )?;
+        if invalid {
+            return Err(Error::Platform(PlatformErrorCode::Linux(0)));
         }
         Ok(neighbors)
     }
