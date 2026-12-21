@@ -164,9 +164,14 @@ fn decode(
                 _ => return Err(malformed()),
             }
         }
+        // The last Netlink message need not carry trailing alignment padding.
+        // Only require the padded boundary when another message follows.
         let aligned = len.checked_add(3).ok_or_else(malformed)? & !3;
         if aligned > remaining.len() {
-            return Err(malformed());
+            if len != remaining.len() {
+                return Err(malformed());
+            }
+            break;
         }
         remaining = &remaining[aligned..];
     }
