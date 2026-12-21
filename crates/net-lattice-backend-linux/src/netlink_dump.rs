@@ -49,6 +49,7 @@ impl DumpSocket {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn dump(
         &mut self,
         request: RouteNetlinkMessage,
