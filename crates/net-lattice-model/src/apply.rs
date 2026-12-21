@@ -193,15 +193,19 @@ impl ApplyPlanReport {
     }
 
     /// Creates a report with phase and timing metadata aligned to outcomes.
+    ///
+    /// Missing entries use the same default metadata as `new`; entries beyond
+    /// the last outcome are not consumed.
     pub fn with_operation_reports(
         outcomes: impl IntoIterator<Item = ApplyStepOutcome>,
         rollback: RollbackStatus,
         operation_reports: impl IntoIterator<Item = MutationOperationReport>,
     ) -> Self {
+        let outcomes: Vec<_> = outcomes.into_iter().collect();
         Self {
-            outcomes: outcomes.into_iter().collect(),
+            operation_reports: MutationOperationReport::aligned(operation_reports, outcomes.len()),
+            outcomes,
             rollback,
-            operation_reports: operation_reports.into_iter().collect(),
         }
     }
 
@@ -1080,5 +1084,32 @@ mod tests {
         assert_eq!(report.applied_count(), 2);
         assert_eq!(report.rejected_count(), 0);
         assert_eq!(report.non_convergent_count(), 0);
+    }
+
+    #[test]
+    fn report_metadata_is_bounded_and_aligned_to_outcomes() {
+        let timed = MutationOperationReport {
+            phase: crate::mutation::MutationExecutionPhase::Execution,
+            duration: std::time::Duration::from_millis(4),
+            stop_reason: None,
+        };
+        let short = ApplyPlanReport::with_operation_reports(
+            [ApplyStepOutcome::Applied, ApplyStepOutcome::NotAttempted],
+            RollbackStatus::NotNeeded,
+            [timed],
+        );
+        assert_eq!(
+            short.operation_reports(),
+            [timed, MutationOperationReport::not_attempted()]
+        );
+        let extra =
+            std::iter::once(timed).chain(std::iter::from_fn(|| panic!("read past outcomes")));
+        let exact = ApplyPlanReport::with_operation_reports(
+            [ApplyStepOutcome::Applied],
+            RollbackStatus::NotNeeded,
+            extra,
+        );
+        assert_eq!(exact.operation_reports(), [timed]);
+        assert!(exact.operation_report(1).is_none());
     }
 }

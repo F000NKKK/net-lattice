@@ -436,6 +436,15 @@ impl MutationOperationReport {
             stop_reason: None,
         }
     }
+
+    pub(crate) fn aligned(
+        reports: impl IntoIterator<Item = Self>,
+        outcome_count: usize,
+    ) -> Vec<Self> {
+        let mut aligned: Vec<_> = reports.into_iter().take(outcome_count).collect();
+        aligned.resize(outcome_count, Self::not_attempted());
+        aligned
+    }
 }
 
 /// Executor report for an ordered [`MutationPlan`].
@@ -468,15 +477,19 @@ impl MutationPlanReport {
     }
 
     /// Creates a report with phase and timing metadata aligned to outcomes.
+    ///
+    /// Missing entries use the same default metadata as `new`; entries beyond
+    /// the last outcome are not consumed.
     pub fn with_operation_reports(
         outcomes: impl IntoIterator<Item = MutationOutcome>,
         rollback: RollbackStatus,
         operation_reports: impl IntoIterator<Item = MutationOperationReport>,
     ) -> Self {
+        let outcomes: Vec<_> = outcomes.into_iter().collect();
         Self {
-            outcomes: outcomes.into_iter().collect(),
+            operation_reports: MutationOperationReport::aligned(operation_reports, outcomes.len()),
+            outcomes,
             rollback,
-            operation_reports: operation_reports.into_iter().collect(),
         }
     }
 
@@ -892,5 +905,32 @@ mod tests {
 
         assert_eq!(preflight.prior_state_indices(), &[0, 1]);
         assert!(preflight.partial_application_indices().is_empty());
+    }
+
+    #[test]
+    fn report_metadata_is_bounded_and_aligned_to_outcomes() {
+        let timed = MutationOperationReport {
+            phase: crate::mutation::MutationExecutionPhase::Execution,
+            duration: std::time::Duration::from_millis(4),
+            stop_reason: None,
+        };
+        let short = MutationPlanReport::with_operation_reports(
+            [MutationOutcome::Applied, MutationOutcome::NotAttempted],
+            RollbackStatus::NotNeeded,
+            [timed],
+        );
+        assert_eq!(
+            short.operation_reports(),
+            [timed, MutationOperationReport::not_attempted()]
+        );
+        let extra =
+            std::iter::once(timed).chain(std::iter::from_fn(|| panic!("read past outcomes")));
+        let exact = MutationPlanReport::with_operation_reports(
+            [MutationOutcome::Applied],
+            RollbackStatus::NotNeeded,
+            extra,
+        );
+        assert_eq!(exact.operation_reports(), [timed]);
+        assert!(exact.operation_report(1).is_none());
     }
 }

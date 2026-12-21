@@ -246,34 +246,44 @@ impl Diff {
     }
 }
 
+/// A single index over desired entries. Keep the last input position even
+/// when two entries are equal, and track matches without indexing current
+/// entries or cloning requests that will not appear in the output.
+struct DesiredIndex<K>(HashMap<K, (usize, bool)>);
+
+impl<K: Eq + std::hash::Hash> DesiredIndex<K> {
+    fn new(keys: impl Iterator<Item = K>) -> Self {
+        let mut entries = HashMap::new();
+        for (index, key) in keys.enumerate() {
+            entries.insert(key, (index, false));
+        }
+        Self(entries)
+    }
+
+    fn observe(&mut self, key: &K) -> Option<usize> {
+        let (index, observed) = self.0.get_mut(key)?;
+        *observed = true;
+        Some(*index)
+    }
+
+    fn added(&self, key: &K, index: usize) -> bool {
+        self.0.get(key) == Some(&(index, false))
+    }
+}
+
 fn compute_routes(current: &[Route], desired: Option<&[RouteConfig]>) -> Vec<RouteChange> {
     let Some(desired) = desired else {
         return Vec::new();
     };
-
-    let current_keys: std::collections::HashSet<RouteKey> =
-        current.iter().map(RouteKey::from_route).collect();
-    // Last-one-wins for duplicate keys within `desired`: track each key's
-    // final occurrence index rather than comparing values, since two
-    // duplicate entries can be value-equal (route's natural key is its
-    // whole value), which would otherwise make every duplicate look like
-    // "the last one".
-    let mut last_index: HashMap<RouteKey, usize> = HashMap::new();
-    for (index, config) in desired.iter().enumerate() {
-        last_index.insert(RouteKey::from_config(config), index);
-    }
-
+    let mut index = DesiredIndex::new(desired.iter().map(RouteKey::from_config));
     let mut changes = Vec::new();
     for route in current {
-        if !last_index.contains_key(&RouteKey::from_route(route)) {
+        if index.observe(&RouteKey::from_route(route)).is_none() {
             changes.push(RouteChange::Removed(route.clone()));
         }
     }
-    // Preserve caller order for deterministic diffs; only the final
-    // occurrence of each key is emitted.
-    for (index, config) in desired.iter().enumerate() {
-        let key = RouteKey::from_config(config);
-        if last_index.get(&key) == Some(&index) && !current_keys.contains(&key) {
+    for (position, config) in desired.iter().enumerate() {
+        if index.added(&RouteKey::from_config(config), position) {
             changes.push(RouteChange::Added(*config));
         }
     }
@@ -312,31 +322,43 @@ fn compute_interfaces(
     current: &[crate::interface::Interface],
     desired: Option<&[crate::interface::InterfaceConfig]>,
 ) -> Vec<InterfaceDiff> {
-    let Some(desired) = desired else {
+    let Some(desired) = desired.filter(|entries| !entries.is_empty()) else {
         return Vec::new();
     };
 
-    // Last-one-wins for duplicate InterfaceId within `desired`: track each
-    // ID's final occurrence index rather than comparing values, since two
-    // duplicate entries can be value-equal.
-    let mut last_index: HashMap<InterfaceId, usize> = HashMap::new();
+    // Last request wins; retain the first observation just as a linear
+    // find would. Only index IDs that the caller actually manages.
+    let mut requests = HashMap::new();
     for (index, config) in desired.iter().enumerate() {
-        last_index.insert(config.interface_id(), index);
+        requests.insert(config.interface_id(), (index, None));
+    }
+    if requests.len() == 1 {
+        if let Some((id, (_, observed))) = requests.iter_mut().next() {
+            *observed = current.iter().find(|iface| iface.id == *id);
+        }
+    } else {
+        let mut missing = requests.len();
+        for iface in current {
+            if let Some((_, observed @ None)) = requests.get_mut(&iface.id) {
+                *observed = Some(iface);
+                missing -= 1;
+                if missing == 0 {
+                    break;
+                }
+            }
+        }
     }
 
     let mut diffs = Vec::new();
     for (index, config) in desired.iter().enumerate() {
         let interface_id = config.interface_id();
-        // Skip earlier duplicates while retaining the caller's ordering for
-        // the surviving entries.
-        if last_index.get(&interface_id) != Some(&index) {
-            continue;
-        }
-
-        let Some(observed) = current.iter().find(|iface| iface.id == interface_id) else {
-            // Target-missing outcome: not represented in Diff's output.
+        let Some((last, Some(observed))) = requests.get(&interface_id) else {
+            // Missing observations are not represented in Diff.
             continue;
         };
+        if *last != index {
+            continue;
+        }
 
         let admin_state = config.admin_state().and_then(|desired_admin| {
             if admin_state_matches(observed.admin_state, desired_admin) {
@@ -402,27 +424,20 @@ fn compute_neighbors(
         return Vec::new();
     };
 
-    let mut desired_map: HashMap<NeighborKey, StaticNeighbor> = HashMap::new();
-    let mut last_index: HashMap<NeighborKey, usize> = HashMap::new();
-    for (index, neighbor) in desired.iter().enumerate() {
-        let key = NeighborKey {
-            interface_id: neighbor.interface_id,
-            address: neighbor.address,
-        };
-        desired_map.insert(key, *neighbor);
-        last_index.insert(key, index);
-    }
-
+    let key_for = |neighbor: &StaticNeighbor| NeighborKey {
+        interface_id: neighbor.interface_id,
+        address: neighbor.address,
+    };
+    let mut desired_index = DesiredIndex::new(desired.iter().map(key_for));
     let mut changes = Vec::new();
-    let mut matched: std::collections::HashSet<NeighborKey> = std::collections::HashSet::new();
     for entry in current {
         let key = NeighborKey {
             interface_id: InterfaceId::new(u64::from(entry.interface_index)),
             address: entry.address,
         };
-        match desired_map.get(&key) {
-            Some(desired_neighbor) => {
-                matched.insert(key);
+        match desired_index.observe(&key) {
+            Some(position) => {
+                let desired_neighbor = &desired[position];
                 if entry.mac != Some(desired_neighbor.mac) {
                     changes.push(NeighborChange::Changed {
                         current: entry.clone(),
@@ -433,15 +448,8 @@ fn compute_neighbors(
             None => changes.push(NeighborChange::Removed(entry.clone())),
         }
     }
-    // Preserve desired input order; only the final occurrence of each key
-    // (tracked by index, not value, since duplicates can be value-equal) is
-    // emitted.
-    for (index, neighbor) in desired.iter().enumerate() {
-        let key = NeighborKey {
-            interface_id: neighbor.interface_id,
-            address: neighbor.address,
-        };
-        if last_index.get(&key) == Some(&index) && !matched.contains(&key) {
+    for (position, neighbor) in desired.iter().enumerate() {
+        if desired_index.added(&key_for(neighbor), position) {
             changes.push(NeighborChange::Added(*neighbor));
         }
     }
@@ -456,27 +464,20 @@ fn compute_addresses(
         return Vec::new();
     };
 
-    let mut desired_map: HashMap<AddressKey, NewInterfaceAddress> = HashMap::new();
-    let mut last_index: HashMap<AddressKey, usize> = HashMap::new();
-    for (index, address) in desired.iter().enumerate() {
-        let key = AddressKey {
-            interface_id: address.interface_id,
-            address: address.address,
-        };
-        desired_map.insert(key, address.clone());
-        last_index.insert(key, index);
-    }
-
+    let key_for = |address: &NewInterfaceAddress| AddressKey {
+        interface_id: address.interface_id,
+        address: address.address,
+    };
+    let mut desired_index = DesiredIndex::new(desired.iter().map(key_for));
     let mut changes = Vec::new();
-    let mut matched: std::collections::HashSet<AddressKey> = std::collections::HashSet::new();
     for observed in current {
         let key = AddressKey {
             interface_id: InterfaceId::new(u64::from(observed.interface_index)),
             address: observed.address,
         };
-        match desired_map.get(&key) {
-            Some(desired_address) => {
-                matched.insert(key);
+        match desired_index.observe(&key) {
+            Some(position) => {
+                let desired_address = &desired[position];
                 let mismatched_broadcast = match desired_address.broadcast {
                     Some(desired_broadcast) => {
                         observed.broadcast
@@ -494,15 +495,8 @@ fn compute_addresses(
             None => changes.push(AddressChange::Removed(observed.clone())),
         }
     }
-    // Preserve desired input order; only the final occurrence of each key
-    // (tracked by index, not value, since duplicates can be value-equal) is
-    // emitted.
-    for (index, address) in desired.iter().enumerate() {
-        let key = AddressKey {
-            interface_id: address.interface_id,
-            address: address.address,
-        };
-        if last_index.get(&key) == Some(&index) && !matched.contains(&key) {
+    for (position, address) in desired.iter().enumerate() {
+        if desired_index.added(&key_for(address), position) {
             changes.push(AddressChange::Added(address.clone()));
         }
     }
@@ -547,6 +541,19 @@ mod tests {
     use crate::neighbor::NeighborId;
     use crate::route::RouteId;
     use net_lattice_ip::{Ipv4Address, Ipv4Network, Ipv4PrefixLength};
+
+    #[test]
+    fn desired_index_preserves_last_request_and_repeated_observations() {
+        let mut requested = DesiredIndex::new([1, 2, 1, 3].into_iter());
+        assert!(!requested.added(&1, 0));
+        assert!(requested.added(&1, 2));
+        assert!(requested.added(&2, 1));
+        assert_eq!(requested.observe(&1), Some(2));
+        assert_eq!(requested.observe(&1), Some(2));
+        assert_eq!(requested.observe(&4), None);
+        assert!(!requested.added(&1, 2));
+        assert!(requested.added(&3, 3));
+    }
 
     fn network(octet: u8) -> Network {
         Network::from(Ipv4Network::new(
@@ -741,6 +748,47 @@ mod tests {
         let diff = Diff::compute(&current, &desired);
         // second (Down) matches observed (Down), so no diff entry at all.
         assert!(diff.interfaces.is_empty());
+    }
+
+    #[test]
+    fn interface_index_preserves_first_observation_and_last_request_order() {
+        let id = InterfaceId::new;
+        let observed = |n, mtu| {
+            Interface::new(id(n), n as u32, "fixture", InterfaceKind::Ethernet).with_mtu(mtu)
+        };
+        let request = |n, mtu| InterfaceConfig::new(id(n), None, Some(mtu)).unwrap();
+        let current = CurrentState {
+            interfaces: vec![observed(1, 1500), observed(1, 9000), observed(2, 1500)],
+            ..empty_state()
+        };
+        let desired = DesiredState::empty().with_interfaces(vec![
+            request(1, 7000),
+            request(2, 8000),
+            request(3, 9000),
+            request(1, 9000),
+        ]);
+        let entries = Diff::compute(&current, &desired).interfaces;
+        assert_eq!(
+            entries.iter().map(|d| d.interface_id).collect::<Vec<_>>(),
+            [id(2), id(1)]
+        );
+        assert_eq!(
+            entries[1].mtu,
+            Some(Change {
+                current: 1500,
+                desired: 9000
+            })
+        );
+
+        let desired = DesiredState::empty().with_interfaces(vec![request(1, 9000)]);
+        let entries = Diff::compute(&current, &desired).interfaces;
+        assert_eq!(
+            entries[0].mtu,
+            Some(Change {
+                current: 1500,
+                desired: 9000
+            })
+        );
     }
 
     // ---- neighbors ----

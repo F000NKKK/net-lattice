@@ -52,11 +52,11 @@ impl<E> AsyncEventReceiver<E> {
     }
 
     /// Polls the next event without tying the platform crate to a futures API.
-    /// On end-of-stream, releases the native subscription immediately.
+    /// Releases the native subscription on a terminal error or end-of-stream.
     pub fn poll_recv(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<E>>> {
         let this = self.get_mut();
         let result = Pin::new(&mut this.inner).poll_recv(cx);
-        if matches!(result, Poll::Ready(None)) {
+        if matches!(result, Poll::Ready(None | Some(Err(_)))) {
             drop(this.subscription.take());
         }
         result
@@ -95,6 +95,22 @@ mod tests {
         let waker = std::task::Waker::noop();
         let mut context = Context::from_waker(waker);
         Pin::new(receiver).poll_recv(&mut context)
+    }
+
+    #[test]
+    fn terminal_error_releases_native_subscription_on_the_same_poll() {
+        let released = Arc::new(AtomicUsize::new(0));
+        let (sender, receiver) = AsyncEventReceiver::<u8>::bounded();
+        let mut receiver = receiver.with_subscription(DropGuard(Arc::clone(&released)));
+        assert!(sender.send_error(Error::InvalidState));
+        drop(sender);
+        assert!(matches!(
+            poll(&mut receiver),
+            Poll::Ready(Some(Err(Error::InvalidState)))
+        ));
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+        assert!(matches!(poll(&mut receiver), Poll::Ready(None)));
+        assert_eq!(released.load(Ordering::SeqCst), 1);
     }
 
     #[test]

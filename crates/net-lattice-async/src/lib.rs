@@ -9,6 +9,7 @@
 
 #![warn(missing_docs)]
 
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
 use std::sync::{
     Arc,
@@ -30,8 +31,9 @@ use net_lattice_platform::{AsyncEventReceiver, EventReceiver};
 /// [`EventReceiver`]. Applications normally obtain this stream through
 /// `Lattice::watch_async` with Net Lattice's `async` feature.
 ///
-/// On end-of-stream, the transport and native subscription are released even
-/// if the finished stream is retained. The blocking adapter keeps only its
+/// Receiving the terminal backend error or end-of-stream releases the
+/// transport and native subscription even if the finished stream is
+/// retained. The blocking adapter keeps only its
 /// join handle until drop.
 /// Implements [`Stream`].
 pub struct EventStream<E> {
@@ -58,6 +60,8 @@ enum EventStreamReceiver<E> {
 ///
 /// The intermediate queue is bounded. When it is full, the worker waits for
 /// the consumer; the source receiver's own overflow policy then applies.
+/// On a terminal source error the backend subscription is released before
+/// waiting for room to forward that error.
 pub fn from_receiver<E>(receiver: EventReceiver<E>) -> EventStream<E>
 where
     E: Send + 'static,
@@ -92,8 +96,15 @@ where
             }
             Ok(None) => {}
             Err(error) => {
+                // No further reads are possible. Release the subscription
+                // before delivery can park the worker behind a full queue.
+                // Keep reporting the original error even if cleanup panics.
+                let released = catch_unwind(AssertUnwindSafe(|| drop(receiver)));
                 let _ = forward_item(&sender, Err(error), &stop);
-                break;
+                if let Err(payload) = released {
+                    resume_unwind(payload);
+                }
+                return;
             }
         }
     }
@@ -119,11 +130,11 @@ impl<E> Stream for EventStream<E> {
             EventStreamReceiver::Blocking { receiver, .. } => receiver.poll_recv(cx),
             EventStreamReceiver::Native(receiver) => Pin::new(receiver).poll_recv(cx),
         };
-        if matches!(polled, Poll::Ready(None)) {
+        if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
             let previous = std::mem::replace(&mut self.receiver, EventStreamReceiver::Ended(None));
             if let EventStreamReceiver::Blocking { worker, .. } = previous {
-                // EOF proves the producer disconnected, but its thread may
-                // still be unwinding. Do not join it from poll_next.
+                // This worker never emits another item after a terminal
+                // error. It may still be unwinding; never join in poll_next.
                 self.receiver = EventStreamReceiver::Ended(worker);
             }
             // Native subscription and buffered transport are released here.
@@ -192,6 +203,77 @@ mod tests {
             7
         );
         assert!(futures::executor::block_on(events.next()).is_none());
+    }
+
+    #[test]
+    fn native_terminal_item_releases_subscription_without_an_extra_poll() {
+        struct Subscription(Arc<AtomicBool>);
+        impl Drop for Subscription {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let released = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = AsyncEventReceiver::<u8>::bounded();
+        let receiver = receiver.with_subscription(Subscription(Arc::clone(&released)));
+        let mut stream = from_async_receiver(receiver);
+        assert!(sender.send(7, || 0));
+        assert!(sender.send_error(Error::InvalidState));
+        drop(sender);
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Ready(Some(Ok(7)))
+        ));
+        assert!(!released.load(Ordering::Acquire));
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Ready(Some(Err(Error::InvalidState)))
+        ));
+        assert!(released.load(Ordering::Acquire));
+        assert!(matches!(stream.receiver, EventStreamReceiver::Ended(None)));
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
+    }
+
+    #[test]
+    fn blocking_terminal_item_releases_transport_without_joining_worker() {
+        let (sender, receiver) = bounded::<Result<u8>>(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let weak_stop = Arc::downgrade(&stop);
+        let (sent, sent_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            sender.send_blocking(Err(Error::InvalidState)).unwrap();
+            sent.send(()).unwrap();
+            // The producer has not yet dropped its sender; consuming the
+            // terminal item must not wait for this worker to finish.
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let mut stream = EventStream {
+            receiver: EventStreamReceiver::Blocking {
+                receiver,
+                stop,
+                worker: Some(worker),
+            },
+        };
+        sent_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let item = Pin::new(&mut stream).poll_next(&mut cx);
+        let released = weak_stop.upgrade().is_none();
+        let ended = matches!(stream.receiver, EventStreamReceiver::Ended(Some(_)));
+        release.send(()).unwrap();
+        assert!(matches!(item, Poll::Ready(Some(Err(Error::InvalidState)))));
+        assert!(released);
+        assert!(ended);
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Ready(None)
+        ));
     }
 
     #[test]
@@ -283,6 +365,72 @@ mod tests {
             },
         };
         drop(stream);
+    }
+
+    #[test]
+    fn terminal_error_releases_source_even_while_the_destination_queue_is_full() {
+        struct DropNotice(std::sync::mpsc::Sender<()>);
+        impl Drop for DropNotice {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let (notify, released) = std::sync::mpsc::channel();
+        let (source, rx) = EventReceiver::bounded_with_capacity(1);
+        let rx = rx.with_subscription(DropNotice(notify));
+        assert!(source.send_error(Error::InvalidState));
+
+        let (target, mut consumer) = bounded::<Result<u8>>(1);
+        assert!(target.try_send(Ok(7)).is_ok());
+        let worker = thread::spawn(move || {
+            forward_receiver(rx, target, Arc::new(AtomicBool::new(false)));
+        });
+
+        let released_before_drain = released.recv_timeout(Duration::from_secs(2)).is_ok();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            consumer.poll_recv(&mut cx),
+            Poll::Ready(Some(Ok(7)))
+        ));
+        worker.join().unwrap();
+        assert!(matches!(
+            consumer.poll_recv(&mut cx),
+            Poll::Ready(Some(Err(Error::InvalidState)))
+        ));
+        assert!(matches!(consumer.poll_recv(&mut cx), Poll::Ready(None)));
+        assert!(
+            released_before_drain,
+            "the native source stayed alive behind backpressure"
+        );
+    }
+
+    #[test]
+    fn panicking_source_cleanup_cannot_hide_the_final_error() {
+        struct BrokenDrop;
+        impl Drop for BrokenDrop {
+            fn drop(&mut self) {
+                panic!("source cleanup");
+            }
+        }
+
+        let (source, rx) = EventReceiver::bounded_with_capacity(1);
+        assert!(source.send_error(Error::InvalidState));
+        let (target, mut consumer) = bounded::<Result<u8>>(1);
+        let worker = thread::spawn(move || {
+            forward_receiver(
+                rx.with_subscription(BrokenDrop),
+                target,
+                Arc::new(AtomicBool::new(false)),
+            );
+        });
+        assert!(worker.join().is_err());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            consumer.poll_recv(&mut cx),
+            Poll::Ready(Some(Err(Error::InvalidState)))
+        ));
+        assert!(matches!(consumer.poll_recv(&mut cx), Poll::Ready(None)));
     }
 
     #[test]
